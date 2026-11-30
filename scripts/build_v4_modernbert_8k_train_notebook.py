@@ -191,19 +191,21 @@ COLAB_CFG_PATH = str(PROJECT_ROOT / "configs" / "colab_v4_modernbert_8k.yaml")
 with open(COLAB_CFG_PATH, "w", encoding="utf-8") as fh:
     yaml.safe_dump(v4_cfg, fh, sort_keys=False)
 
-# Reuse data/processed_v4 if already prepared (same seed & sources), else run prepare_data.py
+# Reuse data/processed_v4 if already prepared (same seed & sources), else run prepare_data in-process for live tqdm bars
+from scripts.prepare_data import main as prepare_data_main
+
 FORCE_REBUILD_DATA = False
 if FORCE_REBUILD_DATA or not (Path(DATA_DIR) / "prepare_report.json").is_file():
-    cmd = [
-        sys.executable, "scripts/prepare_data.py",
+    prep_argv = [
         "--config", COLAB_CFG_PATH,
         "--sources", *DATA_SOURCES,
         "--output_dir", DATA_DIR,
         "--seed", str(SEED),
+        "--fraction", str(DATA_FRACTION),
         "--workers", str(NUM_WORKERS),
     ]
-    print("Running:", " ".join(cmd))
-    subprocess.check_call(cmd)
+    print("Running prepare_data:", " ".join(prep_argv), flush=True)
+    prepare_data_main(prep_argv)
 else:
     print(f"Reusing existing prepared data in {DATA_DIR}")
 
@@ -256,17 +258,12 @@ def _read_jsonl_lines(path: Path):
 train_lines = []
 dev_by_source = {}
 pool_tools = []
-rng = random.Random(SEED)
 for src in DATA_SOURCES:
     tr_p = data_root / f"{src}_train.jsonl"
     dv_p = data_root / f"{src}_dev.jsonl"
     tr_l = _read_jsonl_lines(tr_p)
     dv_l = _read_jsonl_lines(dv_p)
-    tr_full = len(tr_l)
-    if DATA_FRACTION < 1.0 and tr_l:
-        k = max(1, int(round(len(tr_l) * DATA_FRACTION)))
-        tr_l = rng.sample(tr_l, k)
-    print(f"Source {src:<20}: train_used={len(tr_l):6d}/{tr_full:6d} (frac={DATA_FRACTION}) | dev_raw={len(dv_l):5d}")
+    print(f"Source {src:<20}: train_rows={len(tr_l):6d} | dev_rows={len(dv_l):5d}")
     train_lines.extend(tr_l)
     if dv_l:
         dev_by_source[f"dev_{src}"] = dv_l

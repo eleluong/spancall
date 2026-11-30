@@ -129,6 +129,8 @@ class HermesAgentTracesLoader(BaseDatasetLoader):
         unroll_turns: bool = True,
         include_stop_turns: bool = True,
         max_rows_per_tool_output: int = 24,
+        max_recent_rows: int = 64,
+        max_turns_per_trajectory: int = 8,
         max_tool_value_chars: int = 512,
     ) -> None:
         self.data_path_or_hub_id = data_path_or_hub_id
@@ -140,6 +142,8 @@ class HermesAgentTracesLoader(BaseDatasetLoader):
         self.unroll_turns = bool(unroll_turns)
         self.include_stop_turns = bool(include_stop_turns)
         self.max_rows_per_tool_output = int(max_rows_per_tool_output)
+        self.max_recent_rows = int(max_recent_rows)
+        self.max_turns_per_trajectory = int(max_turns_per_trajectory)
         self.max_tool_value_chars = int(max_tool_value_chars)
         self.stats: Dict[str, int] = {
             "rows_seen": 0,
@@ -240,6 +244,8 @@ class HermesAgentTracesLoader(BaseDatasetLoader):
                         if len(r["value"]) > self.max_tool_value_chars:
                             r["value"] = r["value"][: self.max_tool_value_chars]
                     recent_rows.extend(flat)
+                    if self.max_recent_rows > 0 and len(recent_rows) > self.max_recent_rows:
+                        recent_rows = recent_rows[-self.max_recent_rows :]
                     n_prior_tools += 1
                     continue
 
@@ -318,10 +324,25 @@ class HermesAgentTracesLoader(BaseDatasetLoader):
                             "value": prose_only[: self.max_tool_value_chars],
                             "source": "conversation",
                         })
+                        if self.max_recent_rows > 0 and len(recent_rows) > self.max_recent_rows:
+                            recent_rows = recent_rows[-self.max_recent_rows :]
 
             if not row_samples:
                 continue
-            emitted = row_samples if self.unroll_turns else [row_samples[-1]]
+            if not self.unroll_turns:
+                emitted = [row_samples[-1]]
+            elif self.max_turns_per_trajectory > 0 and len(row_samples) > self.max_turns_per_trajectory:
+                # Evenly sample across the trajectory while always preserving the
+                # first turn and the final turn (often a post_tool_stop).
+                k = self.max_turns_per_trajectory
+                idxs = sorted({
+                    0,
+                    len(row_samples) - 1,
+                    *(int(round(j * (len(row_samples) - 1) / max(1, k - 1))) for j in range(k)),
+                })[:k]
+                emitted = [row_samples[i] for i in idxs]
+            else:
+                emitted = row_samples
             for s in emitted:
                 self.stats["samples_yielded"] += 1
                 if s.metadata.get("turn_kind") == "post_tool_stop":

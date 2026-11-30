@@ -27,11 +27,20 @@ Example::
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 import json
+import multiprocessing
 import os
+import random
 import sys
+import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from tqdm.auto import tqdm
+except Exception:  # pragma: no cover
+    def tqdm(it, **kwargs):  # type: ignore[misc]
+        return it
 
 # Allow running from the repo root without installing the package.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -54,7 +63,7 @@ from spancall.data.sources import (
 )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="SpanCall Data Preparation Pipeline")
     parser.add_argument("--config", type=str, default="configs/default.yaml", help="Path to config YAML")
     parser.add_argument("--sources", nargs="+", default=["hermes"], help="Data source names to ingest")
@@ -63,12 +72,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip_mix", action="store_true", help="Disable the 55/20/10/15 stratified train mix")
     parser.add_argument("--seed", type=int, default=None, help="Override the pipeline seed (default: config data.schema_split.seed)")
     parser.add_argument(
+        "--fraction",
+        type=float,
+        default=1.0,
+        help="Optional deterministic fraction (0 < f <= 1.0) of ingested samples to keep BEFORE align/augment",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=max(1, min(8, os.cpu_count() or 2)),
         help="Parallel worker processes for reverse-alignment and augmentation (1 = sequential)",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 _WORKER_ALIGNER: Any = None
@@ -104,6 +119,13 @@ def _augment_chunk(task: Tuple[int, int, List[UnifiedSample]]) -> Tuple[List[Uni
         counts.update(v.metadata.get("aug_type") for v in variants)
         out.extend(variants)
     return out, dict(counts)
+
+
+def _pool_kwargs(workers: int) -> Dict[str, Any]:
+    kw: Dict[str, Any] = {"max_workers": workers}
+    if "fork" in multiprocessing.get_all_start_methods():
+        kw["mp_context"] = multiprocessing.get_context("fork")
+    return kw
 
 
 def _chunks(items: List[Any], size: int) -> List[List[Any]]:
@@ -275,13 +297,20 @@ def _process_source(
     mix_kwargs = _stratum_mix_from_yaml(cfg_yaml)
 
     # ---- 1. reverse alignment ---------------------------------------------
+    t_align = time.perf_counter()
     workers = max(1, int(getattr(args, "workers", 1) or 1))
+    print(f"[SpanCall Data] [{source_name}] Stage 1/5 align: {len(samples)} samples (workers={workers})...", flush=True)
     if workers > 1 and len(samples) >= 256:
-        chunk_size = max(64, min(512, len(samples) // (workers * 4) or 64))
+        chunk_size = max(64, min(256, len(samples) // (workers * 6) or 64))
         sample_chunks = _chunks(samples, chunk_size)
         aligned = []
-        with ProcessPoolExecutor(max_workers=workers, initializer=_init_align_worker) as ex:
-            for part in ex.map(_align_chunk, sample_chunks):
+        with ProcessPoolExecutor(initializer=_init_align_worker, **_pool_kwargs(workers)) as ex:
+            for part in tqdm(
+                ex.map(_align_chunk, sample_chunks),
+                total=len(sample_chunks),
+                desc=f"{source_name}:align ({workers}w)",
+                unit="chunk",
+            ):
                 aligned.extend(part)
     else:
         aligner = ReverseAligner(
@@ -289,7 +318,8 @@ def _process_source(
             max_date_drift_days=14,
             align_json_mode_keys=True,
         )
-        aligned = [aligner.align(s) for s in samples]
+        aligned = [aligner.align(s) for s in tqdm(samples, desc=f"{source_name}:align", unit="row")]
+    print(f"[SpanCall Data] [{source_name}] Stage 1/5 align done in {time.perf_counter() - t_align:.1f}s", flush=True)
     align_stats: Dict[str, Any] = {
         "total": len(aligned),
         "stratum_f": sum(1 for s in aligned if s.stratum == Stratum.F),
@@ -341,20 +371,27 @@ def _process_source(
         print(f"  {cfg:<28} F={f:>6} A={a:>6} F_share={share:.3f}  {flag}")
 
     # ---- 2. augmentation ----------------------------------------------------
+    t_aug = time.perf_counter()
     aug_stats: Dict[str, Any] = {"total_augmented": 0}
     if args.skip_augment:
         augmented = aligned
-        print(f"[SpanCall Data] [{source_name}] Augmentation skipped (--skip_augment)")
+        print(f"[SpanCall Data] [{source_name}] Stage 2/5 augment skipped (--skip_augment)", flush=True)
     else:
+        print(f"[SpanCall Data] [{source_name}] Stage 2/5 augment: {len(aligned)} samples (workers={workers})...", flush=True)
         augmented = list(aligned)
         aug_by_type: Counter = Counter()
         if workers > 1 and len(aligned) >= 256:
-            chunk_size = max(64, min(512, len(aligned) // (workers * 4) or 64))
+            chunk_size = max(64, min(256, len(aligned) // (workers * 6) or 64))
             aug_tasks = [
                 (idx, seed, ch) for idx, ch in enumerate(_chunks(aligned, chunk_size))
             ]
-            with ProcessPoolExecutor(max_workers=workers) as ex:
-                for variants, counts in ex.map(_augment_chunk, aug_tasks):
+            with ProcessPoolExecutor(**_pool_kwargs(workers)) as ex:
+                for variants, counts in tqdm(
+                    ex.map(_augment_chunk, aug_tasks),
+                    total=len(aug_tasks),
+                    desc=f"{source_name}:augment ({workers}w)",
+                    unit="chunk",
+                ):
                     aug_by_type.update(counts)
                     augmented.extend(variants)
         else:
@@ -366,18 +403,20 @@ def _process_source(
                 enable_adversarial_markers=True,
                 seed=seed,
             )
-            for s in aligned:
+            for s in tqdm(aligned, desc=f"{source_name}:augment", unit="row"):
                 variants = augmenter.augment(s)
                 aug_by_type.update(v.metadata.get("aug_type") for v in variants)
                 augmented.extend(variants)
         aug_stats["total_augmented"] = len(augmented) - len(aligned)
         aug_stats["by_type"] = dict(aug_by_type)
         print(
-            f"[SpanCall Data] [{source_name}] Augmentation produced "
-            f"{aug_stats['total_augmented']} variants {dict(aug_by_type)}"
+            f"[SpanCall Data] [{source_name}] Stage 2/5 augment done in {time.perf_counter() - t_aug:.1f}s: "
+            f"+{aug_stats['total_augmented']} variants {dict(aug_by_type)}",
+            flush=True,
         )
 
     # ---- 3. schema-disjoint partition (train/dev/calib/test_ood_schema) ----
+    t_part = time.perf_counter()
     mixer = DatasetMixer(pack_tools=pack_tools, seed=seed, **mix_kwargs)
     schema_splits = mixer.partition_by_schema(
         augmented,
@@ -388,11 +427,13 @@ def _process_source(
         group_by=group_by,
     )
     print(
-        f"[SpanCall Data] [{source_name}] Schema partition (group_by={group_by}): "
-        + ", ".join(f"{k.value}={len(v)}" for k, v in schema_splits.items())
+        f"[SpanCall Data] [{source_name}] Stage 3/5 partition ({time.perf_counter() - t_part:.1f}s, group_by={group_by}): "
+        + ", ".join(f"{k.value}={len(v)}" for k, v in schema_splits.items()),
+        flush=True,
     )
 
     # ---- 4. finalize into 7 canonical splits --------------------------------
+    t_fin = time.perf_counter()
     augmenter_final = DataAugmenter(
         enable_shuffling=False,
         enable_paraphrase=True,
@@ -407,27 +448,34 @@ def _process_source(
         augmenter=augmenter_final,
         seed=seed,
     )
+    print(f"[SpanCall Data] [{source_name}] Stage 4/5 finalize done in {time.perf_counter() - t_fin:.1f}s:", flush=True)
     for sp in Split:
         n = len(final.get(sp, []))
         f_n = sum(1 for s in final.get(sp, []) if s.stratum == Stratum.F)
-        print(f"[SpanCall Data] [{source_name}] final/{sp.value}: n={n} F={f_n} A={n - f_n}")
+        print(f"  final/{sp.value:<18}: n={n:6d} F={f_n:6d} A={n - f_n:6d}", flush=True)
 
     # ---- 5. write JSONL + report -------------------------------------------
+    t_wr = time.perf_counter()
     paths = write_splits_jsonl(final, args.output_dir, prefix=source_name)
     report = build_report(final, align_stats, aug_stats, pack_tools, seed)
     report["source"] = source_name
     report["group_by"] = group_by
-    print(f"[SpanCall Data] [{source_name}] Split files -> {sorted(paths.values())}")
+    print(f"[SpanCall Data] [{source_name}] Stage 5/5 wrote {len(paths)} files in {time.perf_counter() - t_wr:.1f}s", flush=True)
     return report
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    t_total = time.perf_counter()
+    args = parse_args(argv)
     source_cfgs = _load_sources_from_yaml(args.config)
     requested = [s.strip() for s in (args.sources or ["hermes"])]
+    frac = float(getattr(args, "fraction", 1.0) or 1.0)
 
     with open(args.config, "r") as fh:
         cfg_yaml = yaml.safe_load(fh) or {}
+
+    schema_split = (cfg_yaml.get("data") or {}).get("schema_split") or {}
+    base_seed = args.seed if args.seed is not None else int(schema_split.get("seed", 42))
 
     ingestors = {
         "hermes": (ingest_hermes, "schema"),
@@ -445,10 +493,28 @@ def main() -> None:
             print(f"[SpanCall Data] No {src_name!r} source found in {args.config}; skipping.", file=sys.stderr)
             continue
         ingest_fn, group_by = ingestors[src_name]
+        t_ing = time.perf_counter()
+        print(f"\n[SpanCall Data] === Source `{src_name}`: Stage 0/5 ingesting... ===", flush=True)
         samples: List[UnifiedSample] = []
         for cfg in matched:
             samples.extend(ingest_fn(cfg))
-        print(f"[SpanCall Data] [{src_name}] Total ingested: {len(samples)} UnifiedSample records")
+        raw_n = len(samples)
+        if 0.0 < frac < 1.0 and samples:
+            k = max(1, int(round(len(samples) * frac)))
+            rng = random.Random(base_seed)
+            indices = sorted(rng.sample(range(len(samples)), k))
+            samples = [samples[i] for i in indices]
+            print(
+                f"[SpanCall Data] [{src_name}] Ingested {raw_n} -> subsampled to {len(samples)} "
+                f"(fraction={frac}) in {time.perf_counter() - t_ing:.1f}s",
+                flush=True,
+            )
+        else:
+            print(
+                f"[SpanCall Data] [{src_name}] Ingested {len(samples)} UnifiedSample records "
+                f"in {time.perf_counter() - t_ing:.1f}s",
+                flush=True,
+            )
         if not samples:
             continue
         reports[src_name] = _process_source(
