@@ -122,6 +122,7 @@ TORCH_DTYPE         = None     # None keeps fp32 heads (v3.3 parity); FA2 auto-u
 # --- Agent & τ-bench evaluation config ---
 BACKEND        = "openai"      # "openai" (live LLM) | "deterministic" (offline smoke)
 MODES          = ["llm_only", "router_schema", "hybrid_fill_schema", "prefetch_router", "shadow"]
+SUITE          = "extended"    # "simple" (10 tasks) | "extended" (16 diverse tasks)
 SKIP_HIGH_RISK = True          # Route risk_tier='high' write tools to LLM for confirmation/policy
 VIRTUAL_ROUTING_TOOLS = False  # Set True to A/B test reply_to_user / delegate_to_llm virtual tools
 MAX_TURNS      = 12
@@ -243,7 +244,10 @@ from scripts.eval_tau_bench import (
     serialize_trace,
 )
 from spancall.agent.backends.openai_adapter import OpenAIAPIBackend
-from spancall.agent.tools.tau_retail import build_simple_tau_retail_suite
+from spancall.agent.tools.tau_retail import (
+    build_extended_tau_retail_suite,
+    build_simple_tau_retail_suite,
+)
 from spancall.agent.trace import RoutingDecision
 from spancall.hub import load_resolver
 
@@ -268,9 +272,10 @@ if BACKEND == "openai":
 else:
     backend = DeterministicTauRetailBackend()
 
-tasks = build_simple_tau_retail_suite()
+tasks = build_extended_tau_retail_suite() if SUITE == "extended" else build_simple_tau_retail_suite()
 if TASK_LIMIT and TASK_LIMIT > 0:
     tasks = tasks[:TASK_LIMIT]
+print(f"Suite={SUITE} ({len(tasks)} tasks)")
 
 total_runs = len(MODES) * len(tasks)
 pbar = tqdm(total=total_runs, desc="Evaluating τ-bench", unit="task")
@@ -285,10 +290,11 @@ def _on_task_complete(mode_name, idx, n_tasks, tr):
     hits = sum(1 for s in tr.steps if s.decision == RoutingDecision.SPANCALL_HIT)
     pf_hits = sum(1 for s in tr.steps if (s.spancall_features or {}).get("prefetch"))
     ch_hits = sum(1 for s in tr.steps if (s.spancall_features or {}).get("event_chained"))
+    pf_disc = int(tr.metadata.get("prefetch_discarded") or 0)
     status = "PASS" if tr.task_success else "FAIL"
     hit_detail = f"{hits}"
-    if pf_hits or ch_hits:
-        hit_detail = f"{hits} (pf={pf_hits}, chain={ch_hits})"
+    if pf_hits or ch_hits or pf_disc:
+        hit_detail = f"{hits} (pf={pf_hits}, ch={ch_hits}, disc={pf_disc})"
     pbar.set_postfix_str(f"{mode_name} {idx}/{n_tasks} {status}")
     pbar.update(1)
     pbar.write(

@@ -125,7 +125,9 @@ class ReActAgentLoop(BaseAgentLoop):
         self.environment.reset()
         executed_calls: Set[Tuple[str, str]] = set()
         last_user_msg_idx = -1
+        spancall_failed_user_idx = -1
         pending_chain_keys: Set[str] = set()
+        prefetch_discarded = 0
         for turn in range(self.max_turns):
             if self.legacy_context:
                 turn_utterance = task_instruction if turn == 0 else ""
@@ -179,9 +181,14 @@ class ReActAgentLoop(BaseAgentLoop):
                     for pf_res, pf_step in prefetched:
                         pf_step.turn_index = len(trace.steps)
                         pf_step.context_trimmed = trimmed_count
-                        new_keys = self._execute_tool_step(
+                        ok, new_keys = self._try_execute_speculative_step(
                             pf_res, pf_step, messages, variant, executed_calls, available_tools
                         )
+                        if not ok:
+                            prefetch_discarded += 1
+                            # Stop speculative prefetch on first failed call to avoid
+                            # forced-softmax noise on masked passes.
+                            break
                         pending_chain_keys.update(new_keys)
                         trace.steps.append(pf_step)
                         trace.total_spancall_calls += 1
@@ -222,16 +229,23 @@ class ReActAgentLoop(BaseAgentLoop):
                     )
                     if not chained:
                         break
+                    any_chain_ok = False
                     for ch_res, ch_step in chained:
                         ch_step.turn_index = len(trace.steps)
                         ch_step.context_trimmed = trimmed_count
                         ch_step.spancall_features["event_chained"] = True
-                        new_keys = self._execute_tool_step(
+                        ok, new_keys = self._try_execute_speculative_step(
                             ch_res, ch_step, messages, variant, executed_calls, available_tools
                         )
+                        if not ok:
+                            prefetch_discarded += 1
+                            continue
+                        any_chain_ok = True
                         pending_chain_keys.update(new_keys)
                         trace.steps.append(ch_step)
                         trace.total_spancall_calls += 1
+                    if not any_chain_ok:
+                        break
 
                 if user_simulator is None and self.environment.evaluate_task_success():
                     trace.task_completed = True
@@ -257,6 +271,23 @@ class ReActAgentLoop(BaseAgentLoop):
                     result, step = self.router.llm_fallback_turn(
                         turn_utterance, messages, available_tools
                     )
+            elif (
+                mode in (
+                    RouterMode.ROUTER,
+                    RouterMode.ROUTER_SCHEMA,
+                    RouterMode.HYBRID_FILL,
+                    RouterMode.HYBRID_FILL_SCHEMA,
+                )
+                and spancall_failed_user_idx == cur_user_msg_idx
+            ):
+                # Hand off to the LLM for the remainder of this user turn after a
+                # SpanCall tool execution error so it cannot burn turns retrying bad args.
+                result, step = self.router.llm_fallback_turn(
+                    turn_utterance,
+                    messages,
+                    available_tools,
+                    gate_reason="prior_spancall_exec_error",
+                )
             else:
                 # ---- route this turn -------------------------------------- #
                 route_kwargs: Dict[str, Any] = {
@@ -299,6 +330,8 @@ class ReActAgentLoop(BaseAgentLoop):
                 new_keys = self._execute_tool_step(
                     result, step, messages, variant, executed_calls, available_tools
                 )
+                if result.get("spancall") and not step.tool_execution_success:
+                    spancall_failed_user_idx = cur_user_msg_idx
                 if mode == RouterMode.PREFETCH_ROUTER and not self.legacy_context:
                     pending_chain_keys.update(new_keys)
             else:
@@ -347,11 +380,51 @@ class ReActAgentLoop(BaseAgentLoop):
         if not trace.task_completed and user_simulator is not None:
             trace.task_success = bool(self.environment.evaluate_task_success())
 
+        if prefetch_discarded:
+            trace.metadata["prefetch_discarded"] = prefetch_discarded
         trace.total_latency_ms = (time.perf_counter() - t0) * 1000
         if not trace.steps:
             # zero-turn degenerate: record the abstain for telemetry
             trace.steps.append(self._bare_trace(0, task_instruction, {"hit": False}))
         return trace
+
+    def _try_execute_speculative_step(
+        self,
+        result: Dict[str, Any],
+        step: StepTrace,
+        messages: List[Dict[str, Any]],
+        variant: IntegrationVariant,
+        executed_calls: Set[Tuple[str, str]],
+        available_tools: List[Any],
+    ) -> Tuple[bool, Set[str]]:
+        """Execute a speculative read-only prefetch call; inject ONLY on success."""
+        from spancall.agent.context import extract_output_keys
+
+        tool_name = str(result.get("tool_name") or "")
+        arguments = result.get("arguments") or {}
+        executed_calls.add(_canonical_call_key(tool_name, arguments))
+        exec_result: ToolExecutionResult = self.environment.execute(tool_name, arguments)
+        if not exec_result.success:
+            return False, set()
+
+        step.selected_tool = tool_name
+        step.tool_arguments = dict(arguments)
+        step.tool_execution_success = True
+        step.tool_output = (
+            exec_result.output if isinstance(exec_result.output, str)
+            else _stringify(exec_result.output)
+        )
+        content = step.tool_output if step.tool_output else ""
+        if variant == IntegrationVariant.S_INJECT:
+            call_id = str(result.get("call_id") or f"call_spancall_{step.turn_index}")
+            inj = self.router.synthesize_injected_call(tool_name, arguments, call_id)
+            if result.get("spancall"):
+                step.spancall_features["injected_call_id"] = call_id
+            messages.append(inj)
+            messages.append(self.router.synthesize_tool_response(tool_name, content, call_id))
+        else:
+            messages.append(self.router.synthesize_tool_response(tool_name, content))
+        return True, extract_output_keys(exec_result.output)
 
     def _execute_tool_step(
         self,

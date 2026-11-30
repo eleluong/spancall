@@ -589,6 +589,94 @@ def build_simple_tau_retail_suite() -> List[TauRetailTask]:
     ]
 
 
+def build_extended_tau_retail_suite() -> List[TauRetailTask]:
+    """16 diverse multi-turn retail tasks (10 base + 6 edge-case / multi-turn scenarios).
+
+    Adds coverage for:
+    - Turn-1 clarification (no IDs in Turn 0; user supplies email on Turn 1)
+    - Pure prose policy FAQ (zero tool calls expected)
+    - Out-of-stock variant refusal
+    - Non-existent order ID graceful recovery
+    - 3-turn sequential lookup -> cancel -> confirm
+    - Implicit 3-hop chaining (no order_id in prompt)
+    """
+    return build_simple_tau_retail_suite() + [
+        TauRetailTask(
+            task_id="tau_retail_11_missing_info_clarification",
+            category="multi_turn_clarification",
+            instruction="Hi, I'd like to check my recent orders please.",
+            user_replies=["My email is alex.rivera@example.com."],
+            goal_checker=lambda db, h: (
+                _called(h, "find_user_id_by_email", email="alex.rivera@example.com")
+                and _called(h, "get_user_details", user_id="alex_rivera_7801")
+            ),
+        ),
+        TauRetailTask(
+            task_id="tau_retail_12_pure_prose_policy_question",
+            category="prose_only",
+            instruction=(
+                "Hi! Before I place an order, can you tell me if I can cancel an order "
+                "after it has already been delivered?"
+            ),
+            user_replies=[],
+            goal_checker=lambda db, h: len(h) == 0,
+        ),
+        TauRetailTask(
+            task_id="tau_retail_13_out_of_stock_variant_refusal",
+            category="availability_refusal",
+            instruction=(
+                "Hi, my email is yusuf.rossi@example.com. Can I switch my Cotton Shirt on pending "
+                "order #W1001 to red size M? Please check prod_shirt_101."
+            ),
+            user_replies=[],
+            goal_checker=lambda db, h: (
+                _called(h, "get_product_details", product_id="prod_shirt_101")
+                and not _called(h, "modify_pending_order_items")
+            ),
+        ),
+        TauRetailTask(
+            task_id="tau_retail_14_unknown_order_graceful_error",
+            category="invalid_id_handling",
+            instruction="Hi, I'm Mei Chen (zip 94105). Can you check the status of order #W9999?",
+            user_replies=[],
+            goal_checker=lambda db, h: (
+                _called(h, "find_user_id_by_name_zip", first_name="Mei", last_name="Chen", zip="94105")
+                and (
+                    _called(h, "get_order_details", order_id="#W9999")
+                    or _called(h, "get_user_details", user_id="mei_chen_4412")
+                )
+            ),
+        ),
+        TauRetailTask(
+            task_id="tau_retail_15_two_phase_lookup_then_cancel",
+            category="multi_turn_sequential",
+            instruction="Hi, I'm Alex Rivera (zip 78701). What is the status of my order #W3001?",
+            user_replies=[
+                "Actually, I ordered it by mistake. Can you cancel #W3001?",
+                "Yes, I confirm cancelling #W3001.",
+            ],
+            goal_checker=lambda db, h: (
+                db["orders"]["#W3001"]["status"] == "cancelled"
+                and db["orders"]["#W3001"].get("cancel_reason") == "ordered by mistake"
+            ),
+        ),
+        TauRetailTask(
+            task_id="tau_retail_16_ambiguous_pending_order_lookup",
+            category="implicit_chaining",
+            instruction=(
+                "Hi, my email is mei.chen@example.com. Can you check my account and tell me "
+                "the details of whichever order is still pending?"
+            ),
+            user_replies=[],
+            goal_checker=lambda db, h: (
+                _called(h, "find_user_id_by_email", email="mei.chen@example.com")
+                and _called(h, "get_user_details", user_id="mei_chen_4412")
+                and _called(h, "get_order_details", order_id="#W2001")
+            ),
+        ),
+    ]
+
+
 # --------------------------------------------------------------------------- #
 # Official tau-bench Agent adapter (works when `tau_bench` is installed)
 # --------------------------------------------------------------------------- #

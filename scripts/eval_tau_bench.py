@@ -44,6 +44,7 @@ from spancall.agent.tools.tau_retail import (
     ScriptedUserSimulator,
     SimpleTauRetailEnvironment,
     TauRetailTask,
+    build_extended_tau_retail_suite,
     build_simple_tau_retail_suite,
 )
 from spancall.agent.trace import ExecutionTrace, RoutingDecision
@@ -83,6 +84,7 @@ class DeterministicTauRetailBackend(BaseLLMBackend):
 
         # Parse state observed from prior tool outputs
         obs_user_id: Optional[str] = None
+        obs_user_details: Optional[Dict[str, Any]] = None
         obs_order: Optional[Dict[str, Any]] = None
         obs_product: Optional[Dict[str, Any]] = None
         for tm in tool_msgs:
@@ -94,6 +96,8 @@ class DeterministicTauRetailBackend(BaseLLMBackend):
                 continue
             if tm.get("name") in ("find_user_id_by_name_zip", "find_user_id_by_email") and data.get("user_id"):
                 obs_user_id = str(data["user_id"])
+            elif tm.get("name") == "get_user_details" and data.get("user_id"):
+                obs_user_details = data
             elif tm.get("name") == "get_order_details" and data.get("order_id"):
                 obs_order = data
             elif tm.get("name") == "get_product_details" and data.get("product_id"):
@@ -107,6 +111,10 @@ class DeterministicTauRetailBackend(BaseLLMBackend):
                 "usage": {"prompt_tokens": 120, "completion_tokens": 24},
                 "latency_ms": max(self.latency_ms, (time.perf_counter() - t0) * 1000.0),
             }
+
+        # 0. Pure prose policy question (no user/order/product lookup needed)
+        if "before i place an order" in full_user.lower():
+            return _ret(None, None, "Only pending orders can be cancelled; delivered orders must be returned instead.")
 
         # 1. Product-only check
         prod_m = re.search(r"(prod_[a-z0-9_]+)", full_user)
@@ -126,33 +134,59 @@ class DeterministicTauRetailBackend(BaseLLMBackend):
                     "find_user_id_by_name_zip",
                     {"first_name": nz.group(1), "last_name": nz.group(2), "zip": nz.group(3)},
                 )
+            # No credentials yet -> ask user to identify themselves
+            if not em and not nz:
+                return _ret(None, None, "Could you please provide your email address or name and zip code?")
 
-        # 3. User details if requested
-        if obs_user_id and "recent orders" in full_user.lower() and "get_user_details" not in called_names:
+        # 3. User details if requested (or implicit pending order discovery)
+        wants_user_details = (
+            "recent orders" in full_user.lower()
+            or "whichever order is still pending" in full_user.lower()
+        )
+        if obs_user_id and wants_user_details and "get_user_details" not in called_names:
             return _ret("get_user_details", {"user_id": obs_user_id})
         if "recent orders" in full_user.lower() and "get_user_details" in called_names:
             return _ret(None, None, "Here are your recent orders.")
 
+        # 3b. Implicit pending order discovery from get_user_details
+        if "whichever order is still pending" in full_user.lower() and obs_user_details is not None:
+            if obs_order is None:
+                user_orders = obs_user_details.get("orders") or []
+                if user_orders and "get_order_details" not in called_names:
+                    return _ret("get_order_details", {"order_id": str(user_orders[0])})
+            return _ret(None, None, f"Your pending order is {obs_order.get('order_id') if obs_order else 'unknown'}.")
+
         # 4. Order details if an order_id is mentioned
         ord_m = re.search(r"(#W\d+)", full_user)
         order_id = ord_m.group(1) if ord_m else None
-        if order_id and obs_order is None and "get_order_details" not in called_names:
+        tried_exact_order = any(
+            tm.get("name") == "get_order_details" and order_id and order_id in str(tm.get("content") or "")
+            for tm in tool_msgs
+        )
+        if order_id and obs_order is None and not tried_exact_order:
             return _ret("get_order_details", {"order_id": order_id})
 
         # 5. Optional product check before item modification
         if prod_m and obs_product is None and "get_product_details" not in called_names:
             return _ret("get_product_details", {"product_id": prod_m.group(1)})
 
-        # 6. Read-only order status inquiry
-        if "status of my order" in full_user.lower() and obs_order is not None:
-            return _ret(None, None, f"Your order {order_id} is currently {obs_order.get('status')}.")
+        # 5b. Out-of-stock variant refusal
+        if "red size m" in full_user.lower() and obs_product is not None:
+            return _ret(None, None, "Sorry, the red size M variant is currently out of stock.")
+
+        # 6. Read-only order status inquiry (only if user hasn't asked to cancel/mutate yet)
+        wants_mutate = any(k in full_user.lower() for k in ("cancel", "shipping address", "change my", "return"))
+        if ("status of my order" in full_user.lower() or "status of order" in full_user.lower()) and not wants_mutate:
+            if obs_order is not None:
+                return _ret(None, None, f"Your order {order_id} is currently {obs_order.get('status')}.")
+            if "get_order_details" in called_names:
+                return _ret(None, None, f"I could not find order {order_id}.")
 
         # 7. Policy refusal: cannot cancel delivered order
         if "cancel" in full_user.lower() and obs_order and obs_order.get("status") != "pending":
             return _ret(None, None, f"Order {order_id} is already {obs_order.get('status')} and cannot be cancelled.")
 
         # 8. Mutations require confirmation turn first
-        wants_mutate = any(k in full_user.lower() for k in ("cancel", "shipping address", "change my", "return"))
         already_mutated = any(
             n in (
                 "cancel_pending_order",
@@ -273,6 +307,8 @@ def summarize_mode_traces(mode: str, traces: Sequence[ExecutionTrace]) -> Dict[s
     buckets = Counter()
     total_turns = 0
     for tr in traces:
+        if tr.metadata.get("prefetch_discarded"):
+            buckets["prefetch_discarded"] += int(tr.metadata["prefetch_discarded"])
         for s in tr.steps:
             total_turns += 1
             decisions[s.decision.value] += 1
@@ -282,6 +318,8 @@ def summarize_mode_traces(mode: str, traces: Sequence[ExecutionTrace]) -> Dict[s
                 buckets["complex_schema_routed"] += 1
             elif gate == "duplicate_call":
                 buckets["duplicate_blocked"] += 1
+            elif gate == "prior_spancall_exec_error":
+                buckets["prior_err_handoff"] += 1
             elif isinstance(gate, str) and gate.startswith("risk_tier:"):
                 buckets["risk_tier_routed"] += 1
             if feats.get("truncated"):
@@ -418,6 +456,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument("--skip-high-risk", action="store_true", help="Route risk_tier='high' tools to LLM")
     ap.add_argument("--virtual-routing-tools", action="store_true", help="Enable 3-way virtual routing tools (reply_to_user / delegate_to_llm)")
+    ap.add_argument("--suite", choices=["simple", "extended"], default="simple", help="Task suite: simple (10 tasks) or extended (16 diverse tasks)")
     ap.add_argument("--max-turns", type=int, default=12)
     ap.add_argument("--limit", type=int, default=0, help="Optional cap on number of tasks (0 = all 10)")
     ap.add_argument("--out-dir", default="", help="Optional directory for JSONL traces and summary.json")
@@ -440,7 +479,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         backend = DeterministicTauRetailBackend()
 
-    tasks = build_simple_tau_retail_suite()
+    tasks = build_extended_tau_retail_suite() if args.suite == "extended" else build_simple_tau_retail_suite()
     if args.limit and args.limit > 0:
         tasks = tasks[: args.limit]
 

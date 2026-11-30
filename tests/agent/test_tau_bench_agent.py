@@ -553,3 +553,90 @@ def test_simple_tau_retail_prefetch_router_all_10_tasks() -> None:
     )
     assert len(summaries) == 1
     assert summaries[0]["success_rate"] == 1.0
+
+
+def test_prefetch_router_discards_failed_speculative_calls_without_polluting_messages() -> None:
+    task = build_simple_tau_retail_suite()[1]
+
+    def _handler(cands: List[ToolDefinition], utt: str, ctx: Any) -> ResolveResult:
+        names = {t.name for t in cands}
+        if "find_user_id_by_email" in names:
+            return ResolveResult(
+                hit=True,
+                tool_name="find_user_id_by_email",
+                payload={"email": "mei.chen@example.com"},
+            )
+        if "get_order_details" in names:
+            # Simulates forced-softmax garbage on pass 2 (invalid order_id)
+            return ResolveResult(
+                hit=True,
+                tool_name="get_order_details",
+                payload={"order_id": "mei.chen"},
+            )
+        if "get_user_details" in names and any("mei_chen_4412" in str(r.get("value", "")) for r in (ctx or [])):
+            return ResolveResult(
+                hit=True,
+                tool_name="get_user_details",
+                payload={"user_id": "mei_chen_4412"},
+            )
+        return ResolveResult(hit=False, abstain_reason="done")
+
+    resolver = _SchemaAwareResolver(_handler)
+    backend = _ScriptedBackend([{"tool_name": None, "arguments": None, "text": "Here are your orders."}])
+    router = ToolCallRouter(
+        resolver=resolver,  # type: ignore[arg-type]
+        llm_backend=backend,
+        mode=RouterMode.PREFETCH_ROUTER,
+        variant=IntegrationVariant.S_INJECT,
+        skip_risk_tiers=("high",),
+    )
+    env = SimpleTauRetailEnvironment(goal_checker=task.goal_checker)
+    loop = ReActAgentLoop(router=router, environment=env, max_turns=6, prevent_duplicate_calls=True)
+    tr = loop.run_task(task.instruction, task.task_id, user_simulator=ScriptedUserSimulator(task.user_replies))
+    assert tr.task_success is True
+    assert tr.metadata.get("prefetch_discarded") == 1
+    # Failed speculative call must NOT appear in trace steps or LLM messages.
+    assert all(s.tool_execution_success for s in tr.steps if s.selected_tool)
+    sent_tool_names = [m.get("name") for m in backend.calls[0]["messages"] if m.get("role") == "tool"]
+    assert "get_order_details" not in sent_tool_names
+    assert sent_tool_names == ["find_user_id_by_email", "get_user_details"]
+
+
+def test_router_schema_hands_off_to_llm_after_spancall_exec_error() -> None:
+    task = build_simple_tau_retail_suite()[0]
+    # SpanCall returns a failing lookup on turn 0; it must hand off to the LLM
+    # for the rest of that user turn instead of burning max_turns retrying bad args.
+    resolver = _ScriptedResolver([
+        ResolveResult(hit=True, tool_name="get_order_details", payload={"order_id": "W1001"}),
+        ResolveResult(hit=True, tool_name="find_user_id_by_name_zip", payload={"first_name": "Bad", "last_name": "Args", "zip": "00000"}),
+    ])
+    router = ToolCallRouter(
+        resolver=resolver,  # type: ignore[arg-type]
+        llm_backend=DeterministicTauRetailBackend(),
+        mode=RouterMode.ROUTER_SCHEMA,
+        variant=IntegrationVariant.S_INJECT,
+        skip_risk_tiers=("high",),
+    )
+    env = SimpleTauRetailEnvironment(goal_checker=task.goal_checker)
+    loop = ReActAgentLoop(router=router, environment=env, max_turns=8, prevent_duplicate_calls=True)
+    tr = loop.run_task(task.instruction, task.task_id, user_simulator=ScriptedUserSimulator(task.user_replies))
+    assert tr.task_success is True
+    assert len(resolver.calls) == 1
+    assert tr.steps[1].spancall_features.get("router_gate_reason") == "prior_spancall_exec_error"
+
+
+def test_extended_tau_retail_suite_all_16_diverse_tasks_succeed() -> None:
+    from spancall.agent.tools.tau_retail import build_extended_tau_retail_suite
+
+    tasks = build_extended_tau_retail_suite()
+    assert len(tasks) == 16
+    summaries, _ = run_simple_tau_retail(
+        resolver=NoOpResolver(),
+        backend=DeterministicTauRetailBackend(),
+        modes=["llm_only", "router_schema", "prefetch_router"],
+        tasks=tasks,
+        skip_risk_tiers=("high",),
+    )
+    for s in summaries:
+        assert s["tasks"] == 16
+        assert s["success_rate"] == 1.0, f"Mode {s['mode']} failed extended suite: {s}"
