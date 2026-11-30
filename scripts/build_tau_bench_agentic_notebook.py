@@ -230,9 +230,12 @@ if len(bench_rows) >= 2:
     print("Parity OK: sdpa and flash_attention_2 produced identical hit/tool/payload.")
 """
     ),
-    _md("## 4. Stage 2 — Run Simple τ-bench Retail Suite & Export Traces"),
+    _md("## 4. Stage 2 — Run Simple τ-bench Retail Suite (Live Progress & Trace Export)"),
     _code(
         """import json
+import time
+from tqdm.auto import tqdm
+from IPython.display import Markdown, display
 from scripts.eval_tau_bench import (
     DeterministicTauRetailBackend,
     _format_markdown_table,
@@ -241,6 +244,7 @@ from scripts.eval_tau_bench import (
 )
 from spancall.agent.backends.openai_adapter import OpenAIAPIBackend
 from spancall.agent.tools.tau_retail import build_simple_tau_retail_suite
+from spancall.agent.trace import RoutingDecision
 from spancall.hub import load_resolver
 
 resolver = load_resolver(
@@ -268,18 +272,84 @@ tasks = build_simple_tau_retail_suite()
 if TASK_LIMIT and TASK_LIMIT > 0:
     tasks = tasks[:TASK_LIMIT]
 
-summaries, traces_by_mode = run_simple_tau_retail(
-    resolver=resolver,
-    backend=backend,
-    modes=MODES,
-    tasks=tasks,
-    skip_risk_tiers=("high",) if SKIP_HIGH_RISK else (),
-    virtual_routing_tools=VIRTUAL_ROUTING_TOOLS,
-    max_turns=MAX_TURNS,
-)
+total_runs = len(MODES) * len(tasks)
+pbar = tqdm(total=total_runs, desc="Evaluating τ-bench", unit="task")
+t_suite_start = time.perf_counter()
+
+
+def _on_mode_start(mode_name, n_tasks):
+    pbar.write(f"\\n>>> Starting mode `{mode_name}` ({n_tasks} tasks)...")
+
+
+def _on_task_complete(mode_name, idx, n_tasks, tr):
+    hits = sum(1 for s in tr.steps if s.decision == RoutingDecision.SPANCALL_HIT)
+    pf_hits = sum(1 for s in tr.steps if (s.spancall_features or {}).get("prefetch"))
+    ch_hits = sum(1 for s in tr.steps if (s.spancall_features or {}).get("event_chained"))
+    status = "PASS" if tr.task_success else "FAIL"
+    hit_detail = f"{hits}"
+    if pf_hits or ch_hits:
+        hit_detail = f"{hits} (pf={pf_hits}, chain={ch_hits})"
+    pbar.set_postfix_str(f"{mode_name} {idx}/{n_tasks} {status}")
+    pbar.update(1)
+    pbar.write(
+        f"  [{mode_name}] ({idx:02d}/{n_tasks:02d}) {tr.task_id:<44} | {status} | "
+        f"steps={len(tr.steps):2d} | hits={hit_detail:<17} | llm={tr.total_llm_calls:2d} | "
+        f"tok={tr.total_tokens_prompt}+{tr.total_tokens_completion} | {tr.total_latency_ms / 1000:.2f}s"
+    )
+
+
+def _on_mode_complete(mode_name, summary):
+    diag = ", ".join(f"{k}={v}" for k, v in sorted((summary.get("diagnostic_buckets") or {}).items())) or "-"
+    pbar.write(
+        f"<<< Finished `{mode_name}` | success={summary['success_rate']:.3f} | "
+        f"hits={summary['total_spancall_hits']} | llm_calls={summary['total_llm_calls']} | "
+        f"prompt_tok={summary['total_tokens_in']} | mean_lat={summary['mean_task_latency_ms']:.1f}ms | {diag}"
+    )
+
+
+try:
+    summaries, traces_by_mode = run_simple_tau_retail(
+        resolver=resolver,
+        backend=backend,
+        modes=MODES,
+        tasks=tasks,
+        skip_risk_tiers=("high",) if SKIP_HIGH_RISK else (),
+        virtual_routing_tools=VIRTUAL_ROUTING_TOOLS,
+        max_turns=MAX_TURNS,
+        on_mode_start=_on_mode_start,
+        on_task_complete=_on_task_complete,
+        on_mode_complete=_on_mode_complete,
+    )
+finally:
+    pbar.close()
+
+elapsed_s = time.perf_counter() - t_suite_start
+print(f"\\nCompleted {total_runs} runs in {elapsed_s:.1f}s.")
 
 table_md = _format_markdown_table(summaries)
-print(table_md)
+display(Markdown("### Summary Table\\n" + table_md))
+
+# Delta comparison vs llm_only baseline
+base_row = next((s for s in summaries if s["mode"] == "llm_only"), None)
+if base_row is not None:
+    delta_lines = [
+        "| Mode | Success | SpanCall Hits | LLM Calls (Δ vs llm_only) | Prompt Tok (Δ) | Mean Lat ms (Δ) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for s in summaries:
+        b_llm = max(1, base_row["total_llm_calls"])
+        b_tok = max(1, base_row["total_tokens_in"])
+        b_lat = max(0.1, base_row["mean_task_latency_ms"])
+        d_llm = (s["total_llm_calls"] - base_row["total_llm_calls"]) / b_llm * 100.0
+        d_tok = (s["total_tokens_in"] - base_row["total_tokens_in"]) / b_tok * 100.0
+        d_lat = (s["mean_task_latency_ms"] - base_row["mean_task_latency_ms"]) / b_lat * 100.0
+        delta_lines.append(
+            f"| `{s['mode']}` | {s['success_rate']:.3f} | {s['total_spancall_hits']} | "
+            f"{s['total_llm_calls']} ({d_llm:+.1f}%) | "
+            f"{s['total_tokens_in']} ({d_tok:+.1f}%) | "
+            f"{s['mean_task_latency_ms']:.1f} ({d_lat:+.1f}%) |"
+        )
+    display(Markdown("### Efficiency Delta vs `llm_only`\\n" + "\\n".join(delta_lines)))
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 (OUT_DIR / "summary.json").write_text(json.dumps(summaries, indent=2), encoding="utf-8")
@@ -292,12 +362,74 @@ for mode, m_traces in traces_by_mode.items():
 print(f"Saved traces & summary to {OUT_DIR}")
 """
     ),
-    _md("## 5. Stage 3 — Diagnose Concrete Failure Modes"),
+    _md("## 5. Per-Task × Mode Comparison Matrix"),
     _code(
-        """# Inspect failed tasks and shadow false-hits on prose turns to guide Stage 4 training.
+        """# Side-by-side matrix: for each task, show PASS/FAIL, SpanCall hits, and LLM calls per mode.
+mode_names = list(traces_by_mode.keys())
+header = "| Task | Category | " + " | ".join(f"`{m}` (hits/llm)" for m in mode_names) + " |"
+sep = "| :--- | :--- | " + " | ".join(":---:" for _ in mode_names) + " |"
+matrix_lines = [header, sep]
+
+n_tasks_run = len(next(iter(traces_by_mode.values()), []))
+for i in range(n_tasks_run):
+    first_tr = traces_by_mode[mode_names[0]][i]
+    cells = []
+    for m in mode_names:
+        tr = traces_by_mode[m][i]
+        hits = sum(1 for s in tr.steps if s.decision == RoutingDecision.SPANCALL_HIT)
+        icon = "PASS" if tr.task_success else "FAIL"
+        cells.append(f"{icon} `{hits}/{tr.total_llm_calls}` ({tr.total_latency_ms/1000:.1f}s)")
+    matrix_lines.append(
+        f"| `{first_tr.task_id}` | {first_tr.metadata.get('category', '-')} | " + " | ".join(cells) + " |"
+    )
+
+display(Markdown("\\n".join(matrix_lines)))
+"""
+    ),
+    _md("## 6. Stage 3 — Detailed Failure-Mode, Routing & Trajectory Diagnostics"),
+    _code(
+        """from collections import Counter
+
 for mode, m_traces in traces_by_mode.items():
     failed = [t for t in m_traces if not t.task_success]
-    print(f"\\n=== Mode: {mode} | Failed tasks: {len(failed)}/{len(m_traces)} ===")
+    decisions = Counter()
+    gates = Counter()
+    abstains = Counter()
+    prefetched_tools = Counter()
+    chained_tools = Counter()
+    exec_errors = []
+
+    for t in m_traces:
+        for s in t.steps:
+            decisions[s.decision.value] += 1
+            feats = s.spancall_features or {}
+            if feats.get("router_gate_reason"):
+                gates[feats["router_gate_reason"]] += 1
+            if feats.get("spancall_abstain_reason"):
+                abstains[feats["spancall_abstain_reason"]] += 1
+            if feats.get("prefetch") and s.selected_tool:
+                prefetched_tools[s.selected_tool] += 1
+            if feats.get("event_chained") and s.selected_tool:
+                chained_tools[s.selected_tool] += 1
+            if s.selected_tool and not s.tool_execution_success:
+                exec_errors.append((t.task_id, s.turn_index, s.decision.value, s.selected_tool, s.tool_arguments, s.tool_output))
+
+    print(f"\\n==================== Mode: {mode} | Failed: {len(failed)}/{len(m_traces)} ====================")
+    print("  Decisions:       ", dict(decisions))
+    if gates:
+        print("  Router gates:    ", dict(gates))
+    if abstains:
+        print("  Abstain reasons: ", dict(abstains.most_common(8)))
+    if prefetched_tools:
+        print("  Prefetched tools:", dict(prefetched_tools))
+    if chained_tools:
+        print("  Chained tools:   ", dict(chained_tools))
+
+    if exec_errors:
+        print(f"  Tool execution errors ({len(exec_errors)}):")
+        for tid, tidx, dec, tool, targs, tout in exec_errors[:10]:
+            print(f"    [{tid} turn={tidx} {dec}] {tool}({targs}) -> {str(tout)[:120]!r}")
+
     for t in failed:
         print(f"  FAILED {t.task_id} ({t.metadata.get('category')}):")
         for s in t.steps:
@@ -318,9 +450,26 @@ for mode, m_traces in traces_by_mode.items():
         print(f"  Shadow false_hit_on_prose turns: {len(false_hits)}")
         for tid, tidx, utt, feats in false_hits[:10]:
             print(f"    [{tid} turn={tidx}] utt={utt[:80]!r}")
+
+# Inspect sample turn-by-turn trajectory for prefetch_router (first 2 tasks)
+if "prefetch_router" in traces_by_mode:
+    print("\\n==================== Sample `prefetch_router` Trajectories ====================")
+    for tr in traces_by_mode["prefetch_router"][:2]:
+        print(f"\\nTask: {tr.task_id} | success={tr.task_success} | hits={sum(1 for s in tr.steps if s.decision == RoutingDecision.SPANCALL_HIT)} | llm_calls={tr.total_llm_calls}")
+        for s in tr.steps:
+            feats = s.spancall_features or {}
+            tags = [k for k in ("prefetch", "event_chained") if feats.get(k)]
+            if feats.get("virtual_route"):
+                tags.append(f"virtual={feats['virtual_route']}")
+            tag_str = f" [{' '.join(tags)}]" if tags else ""
+            print(
+                f"  step={s.turn_index} {s.decision.value:<22}{tag_str} | "
+                f"tool={s.selected_tool} | args={s.tool_arguments} | ok={s.tool_execution_success} | "
+                f"tok={s.llm_tokens_in}+{s.llm_tokens_out} | {s.latency_ms:.1f}ms"
+            )
 """
     ),
-    _md("## 6. (Optional) Official `tau-bench` Runner Hook"),
+    _md("## 7. (Optional) Official `tau-bench` Runner Hook"),
     _code(
         """# Uncomment to install official tau-bench and run TauBenchAgentAdapter on retail/airline:
 # !pip install -q git+https://github.com/sierra-research/tau-bench.git

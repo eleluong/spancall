@@ -331,12 +331,17 @@ def run_simple_tau_retail(
     max_turns: int = 12,
     max_context_tokens: int = 16384,
     context_budget_tokens: int = 4096,
+    on_mode_start: Optional[Any] = None,
+    on_task_complete: Optional[Any] = None,
+    on_mode_complete: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, List[ExecutionTrace]]]:
     suite = list(tasks or build_simple_tau_retail_suite())
     summaries: List[Dict[str, Any]] = []
     traces_by_mode: Dict[str, List[ExecutionTrace]] = {}
 
     for m in modes:
+        if on_mode_start is not None:
+            on_mode_start(m, len(suite))
         router = ToolCallRouter(
             resolver=resolver,
             llm_backend=backend,
@@ -346,7 +351,7 @@ def run_simple_tau_retail(
             virtual_routing_tools=virtual_routing_tools,
         )
         mode_traces: List[ExecutionTrace] = []
-        for task in suite:
+        for idx, task in enumerate(suite, start=1):
             env = SimpleTauRetailEnvironment(goal_checker=task.goal_checker)
             loop = ReActAgentLoop(
                 router=router,
@@ -361,8 +366,13 @@ def run_simple_tau_retail(
             tr = loop.run_task(task.instruction, task.task_id, user_simulator=user_sim)
             tr.metadata["category"] = task.category
             mode_traces.append(tr)
+            if on_task_complete is not None:
+                on_task_complete(m, idx, len(suite), tr)
         traces_by_mode[m] = mode_traces
-        summaries.append(summarize_mode_traces(m, mode_traces))
+        summary = summarize_mode_traces(m, mode_traces)
+        summaries.append(summary)
+        if on_mode_complete is not None:
+            on_mode_complete(m, summary)
 
     return summaries, traces_by_mode
 
