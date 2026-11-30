@@ -121,7 +121,7 @@ MAX_DEV_ROWS         = 2000      # Per-source cap on dev rows to keep tensorizat
 # --- Data & Training Knobs (matched to UltraBERT-380M v4 notebook) ---
 DATA_SOURCES         = ["hermes_agent_traces", "hermes", "xlam"]
 DATA_FRACTION        = 0.2       # Fraction of each source's train split to tensorize & train on (1.0 = full)
-NUM_WORKERS          = max(1, min(12, os.cpu_count() or 4))  # Parallel workers for prepare_data & tensorization
+NUM_WORKERS          = max(8, min(12, os.cpu_count() or 8))  # Force min 8 parallel workers for prepare_data & tensorization
 # Set TRACE_LIMIT (e.g. 500) for a fast end-to-end smoke run; None = full dataset.
 TRACE_LIMIT          = None
 NUM_EPOCHS           = 3

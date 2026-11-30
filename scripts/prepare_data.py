@@ -80,8 +80,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--workers",
         type=int,
-        default=max(1, min(8, os.cpu_count() or 2)),
-        help="Parallel worker processes for reverse-alignment and augmentation (1 = sequential)",
+        default=max(8, min(12, os.cpu_count() or 8)),
+        help="Parallel worker processes for reverse-alignment and augmentation (min 8 by default; pass 1 for sequential)",
     )
     return parser.parse_args(argv)
 
