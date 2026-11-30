@@ -118,6 +118,7 @@ MAX_CANDS           = 1024
 
 # --- Data & Training Knobs ---
 DATA_SOURCES        = ["hermes_agent_traces", "hermes", "xlam"]
+DATA_FRACTION       = 0.2       # Fraction of each source's train split to tensorize & train on (1.0 = full)
 # Set TRACE_LIMIT (e.g. 500) for a fast end-to-end smoke run; None = full dataset.
 TRACE_LIMIT         = None
 NUM_EPOCHS          = 3
@@ -220,6 +221,7 @@ if report_path.is_file():
     _md("## 3. Long-Context Tensorization (`tensorize_sample_lean` @ `MAX_SEQ_LEN`)"),
     _code(
         """from collections import Counter
+import random
 from pathlib import Path
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
@@ -250,12 +252,17 @@ def _read_jsonl_lines(path: Path):
 train_lines = []
 dev_by_source = {}
 pool_tools = []
+rng = random.Random(SEED)
 for src in DATA_SOURCES:
     tr_p = data_root / f"{src}_train.jsonl"
     dv_p = data_root / f"{src}_dev.jsonl"
     tr_l = _read_jsonl_lines(tr_p)
     dv_l = _read_jsonl_lines(dv_p)
-    print(f"Source {src:<20}: train_raw={len(tr_l):6d} | dev_raw={len(dv_l):5d}")
+    tr_full = len(tr_l)
+    if DATA_FRACTION < 1.0 and tr_l:
+        k = max(1, int(round(len(tr_l) * DATA_FRACTION)))
+        tr_l = rng.sample(tr_l, k)
+    print(f"Source {src:<20}: train_used={len(tr_l):6d}/{tr_full:6d} (frac={DATA_FRACTION}) | dev_raw={len(dv_l):5d}")
     train_lines.extend(tr_l)
     if dv_l:
         dev_by_source[f"dev_{src}"] = dv_l
@@ -330,6 +337,8 @@ v4_cfg["experiment"]["name"] = EXPERIMENT_NAME
 v4_cfg["experiment"]["seed"] = SEED
 v4_cfg["experiment"]["output_dir"] = RESULTS_DIR
 v4_cfg["experiment"]["data_dir"] = TENSOR_DIR
+# Section 3 already subsampled train_lines by DATA_FRACTION; keep trainer fraction=1.0 to avoid double-subsampling.
+v4_cfg["data"]["fraction"] = 1.0
 
 v4_cfg["optimization"]["num_epochs"] = NUM_EPOCHS
 v4_cfg["optimization"]["batch_size"] = MICRO_BATCH_SIZE

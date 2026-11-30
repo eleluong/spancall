@@ -10,6 +10,7 @@ experiment:
   output_dir: "results/v4_modernbert_8k"
 
 data:
+  fraction: 0.2
   pack_tools: 12
   max_calls: 1
   call_min_prob: 0.25
