@@ -296,6 +296,14 @@ def summarize_mode_traces(mode: str, traces: Sequence[ExecutionTrace]) -> Dict[s
                 buckets["shadow_false_hit_on_prose"] += 1
             if feats.get("shadow_matched"):
                 buckets["shadow_matched"] += 1
+            if feats.get("prefetch"):
+                buckets["prefetch_hits"] += 1
+            if feats.get("event_chained"):
+                buckets["event_chained_hits"] += 1
+            if feats.get("virtual_route") == "reply_to_user":
+                buckets["reply_routed"] += 1
+            elif feats.get("virtual_route") == "delegate_to_llm":
+                buckets["delegate_routed"] += 1
 
     return {
         "mode": mode,
@@ -319,9 +327,10 @@ def run_simple_tau_retail(
     modes: Sequence[str],
     tasks: Optional[Sequence[TauRetailTask]] = None,
     skip_risk_tiers: Tuple[str, ...] = (),
+    virtual_routing_tools: bool = False,
     max_turns: int = 12,
     max_context_tokens: int = 16384,
-    context_budget_tokens: int = 2048,
+    context_budget_tokens: int = 4096,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, List[ExecutionTrace]]]:
     suite = list(tasks or build_simple_tau_retail_suite())
     summaries: List[Dict[str, Any]] = []
@@ -334,6 +343,7 @@ def run_simple_tau_retail(
             mode=RouterMode(m),
             variant=IntegrationVariant.S_INJECT,
             skip_risk_tiers=skip_risk_tiers,
+            virtual_routing_tools=virtual_routing_tools,
         )
         mode_traces: List[ExecutionTrace] = []
         for task in suite:
@@ -397,6 +407,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Optional weight dtype for SpanCall encoder",
     )
     ap.add_argument("--skip-high-risk", action="store_true", help="Route risk_tier='high' tools to LLM")
+    ap.add_argument("--virtual-routing-tools", action="store_true", help="Enable 3-way virtual routing tools (reply_to_user / delegate_to_llm)")
     ap.add_argument("--max-turns", type=int, default=12)
     ap.add_argument("--limit", type=int, default=0, help="Optional cap on number of tasks (0 = all 10)")
     ap.add_argument("--out-dir", default="", help="Optional directory for JSONL traces and summary.json")
@@ -430,6 +441,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         modes=args.modes,
         tasks=tasks,
         skip_risk_tiers=skip_risk,
+        virtual_routing_tools=args.virtual_routing_tools,
         max_turns=args.max_turns,
     )
 

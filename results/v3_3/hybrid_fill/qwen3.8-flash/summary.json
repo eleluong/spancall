@@ -1,0 +1,555 @@
+{
+  "slug": "qwen3.8-flash",
+  "model": "qwen3.8-flash",
+  "timestamp_utc": "2026-11-30T02:41:45.758020+00:00",
+  "splits": {
+    "fair_hermes_eval": {
+      "SpanCall": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.7431480031323414,
+        "param_F1": 0.6948260742472961,
+        "hit_F": 0.8794048551292091,
+        "p_at_hit": 0.8058771148708815,
+        "false_hit_on_A": 0.6375545851528385,
+        "error_wrong_value": 405,
+        "error_entity_swap": 6,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.7978339350180506,
+            "hit_F": 0.8727436823104693,
+            "p_at_hit": 0.8717683557394003
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.38461538461538464,
+            "hit_F": 0.9230769230769231,
+            "p_at_hit": 0.3974358974358974
+          }
+        },
+        "latency_ms": {
+          "mean": 112.98285309451762,
+          "p50": 69.4963338744401,
+          "p90": 190.91058252456605,
+          "p99": 919.9538727595683
+        },
+        "tokens": {
+          "prompt_tokens_total": 0,
+          "completion_tokens_total": 0,
+          "prompt_tokens_mean": 0.0,
+          "completion_tokens_mean": 0.0,
+          "n_llm_calls": 0,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_only": 1735
+        }
+      },
+      "LLM-only": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.4142521534847298,
+        "param_F1": 0.5594111461619348,
+        "hit_F": 0.8214565387627252,
+        "p_at_hit": 0.5042897998093422,
+        "false_hit_on_A": 0.9126637554585153,
+        "error_wrong_value": 641,
+        "error_entity_swap": 87,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.3935018050541516,
+            "hit_F": 0.8086642599277978,
+            "p_at_hit": 0.48660714285714285
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.5502958579881657,
+            "hit_F": 0.9053254437869822,
+            "p_at_hit": 0.6078431372549019
+          }
+        },
+        "latency_ms": {
+          "mean": 11012.27439184437,
+          "p50": 3386.7911669949535,
+          "p90": 31299.59229999807,
+          "p99": 92751.66007544173
+        },
+        "tokens": {
+          "prompt_tokens_total": 1211663,
+          "completion_tokens_total": 1476388,
+          "prompt_tokens_mean": 698.364841498559,
+          "completion_tokens_mean": 850.9440922190201,
+          "n_llm_calls": 1735,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_only": 1735
+        }
+      },
+      "Router": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.8042286609240408,
+        "param_F1": 0.7258044164037855,
+        "hit_F": 0.9945184025058731,
+        "p_at_hit": 0.8086614173228347,
+        "false_hit_on_A": 0.9847161572052402,
+        "error_wrong_value": 490,
+        "error_entity_swap": 21,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.8664259927797834,
+            "hit_F": 0.9954873646209387,
+            "p_at_hit": 0.8703535811423391
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.39644970414201186,
+            "hit_F": 0.9881656804733728,
+            "p_at_hit": 0.40119760479041916
+          }
+        },
+        "latency_ms": {
+          "mean": 1838.6392730529876,
+          "p50": 84.23284199966474,
+          "p90": 3658.438863021799,
+          "p99": 35232.5285206875
+        },
+        "tokens": {
+          "prompt_tokens_total": 239050,
+          "completion_tokens_total": 245347,
+          "prompt_tokens_mean": 137.78097982708934,
+          "completion_tokens_mean": 141.41037463976946,
+          "n_llm_calls": 320,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_only": 1415,
+          "lean_abstain": 320
+        }
+      },
+      "Router+Schema": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.8238057948316366,
+        "param_F1": 0.7474445275492396,
+        "hit_F": 0.9827721221613156,
+        "p_at_hit": 0.8382470119521912,
+        "false_hit_on_A": 0.9737991266375546,
+        "error_wrong_value": 391,
+        "error_entity_swap": 23,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.8655234657039711,
+            "hit_F": 0.9945848375451264,
+            "p_at_hit": 0.8702359346642469
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.5502958579881657,
+            "hit_F": 0.9053254437869822,
+            "p_at_hit": 0.6078431372549019
+          }
+        },
+        "latency_ms": {
+          "mean": 3345.4202967308765,
+          "p50": 96.3549241240571,
+          "p90": 7384.771474399218,
+          "p99": 51801.31093237611
+        },
+        "tokens": {
+          "prompt_tokens_total": 463088,
+          "completion_tokens_total": 430720,
+          "prompt_tokens_mean": 266.9095100864553,
+          "completion_tokens_mean": 248.2536023054755,
+          "n_llm_calls": 589,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_only": 1146,
+          "lean_abstain": 183,
+          "router_schema_complex": 406
+        }
+      },
+      "HYBRID_FILL": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.8104933437744715,
+        "param_F1": 0.7070454261043673,
+        "hit_F": 0.995301487862177,
+        "p_at_hit": 0.8143194335169158,
+        "false_hit_on_A": 0.9126637554585153,
+        "error_wrong_value": 490,
+        "error_entity_swap": 12,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.8754512635379061,
+            "hit_F": 0.9963898916967509,
+            "p_at_hit": 0.8786231884057971
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.38461538461538464,
+            "hit_F": 0.9881656804733728,
+            "p_at_hit": 0.38922155688622756
+          }
+        },
+        "latency_ms": {
+          "mean": 852.1834186063685,
+          "p50": 84.23284199966474,
+          "p90": 2584.192389528541,
+          "p99": 11133.567601218583
+        },
+        "tokens": {
+          "prompt_tokens_total": 129416,
+          "completion_tokens_total": 92747,
+          "prompt_tokens_mean": 74.59135446685879,
+          "completion_tokens_mean": 53.45648414985591,
+          "n_llm_calls": 320,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_hit": 1415,
+          "hybrid_fill": 243,
+          "hybrid_fill_abstain": 44,
+          "hybrid_fill_full_fallback": 33
+        }
+      },
+      "HYBRID_FILL+Schema": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.8300704776820673,
+        "param_F1": 0.7419561594667352,
+        "hit_F": 0.9859044635865309,
+        "p_at_hit": 0.8419380460683081,
+        "false_hit_on_A": 0.8493449781659389,
+        "error_wrong_value": 358,
+        "error_entity_swap": 11,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.8727436823104693,
+            "hit_F": 0.9963898916967509,
+            "p_at_hit": 0.8759057971014492
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.5502958579881657,
+            "hit_F": 0.9171597633136095,
+            "p_at_hit": 0.6
+          }
+        },
+        "latency_ms": {
+          "mean": 1245.6573324655876,
+          "p50": 96.3549241240571,
+          "p90": 3403.658866996898,
+          "p99": 10470.862423985474
+        },
+        "tokens": {
+          "prompt_tokens_total": 241692,
+          "completion_tokens_total": 138847,
+          "prompt_tokens_mean": 139.3037463976945,
+          "completion_tokens_mean": 80.0270893371758,
+          "n_llm_calls": 589,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_hit": 1146,
+          "hybrid_fill_schema": 471,
+          "hybrid_fill_schema_abstain": 85,
+          "hybrid_fill_schema_full_fallback": 33
+        }
+      }
+    },
+    "fair_xlam_eval": {
+      "SpanCall": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.7658574784651527,
+        "param_F1": 0.673913043478261,
+        "hit_F": 0.8833202819107283,
+        "p_at_hit": 0.8235815602836879,
+        "false_hit_on_A": 0.6899563318777293,
+        "error_wrong_value": 415,
+        "error_entity_swap": 36,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.8402527075812274,
+            "hit_F": 0.8799638989169675,
+            "p_at_hit": 0.9046153846153846
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.2781065088757396,
+            "hit_F": 0.9053254437869822,
+            "p_at_hit": 0.30718954248366015
+          }
+        },
+        "latency_ms": {
+          "mean": 40.977216610586,
+          "p50": 26.627670124980796,
+          "p90": 53.22890274935617,
+          "p99": 281.5198031468103
+        },
+        "tokens": {
+          "prompt_tokens_total": 0,
+          "completion_tokens_total": 0,
+          "prompt_tokens_mean": 0.0,
+          "completion_tokens_mean": 0.0,
+          "n_llm_calls": 0,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_only": 1735
+        }
+      },
+      "LLM-only": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.7901331245105716,
+        "param_F1": 0.8273729497176661,
+        "hit_F": 0.9984338292873923,
+        "p_at_hit": 0.7913725490196079,
+        "false_hit_on_A": 0.9934497816593887,
+        "error_wrong_value": 335,
+        "error_entity_swap": 174,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.7689530685920578,
+            "hit_F": 0.9981949458483754,
+            "p_at_hit": 0.7703435804701627
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.9289940828402367,
+            "hit_F": 1.0,
+            "p_at_hit": 0.9289940828402367
+          }
+        },
+        "latency_ms": {
+          "mean": 3583.5815213709902,
+          "p50": 1894.7633339994354,
+          "p90": 4629.352408595152,
+          "p99": 44026.23196544312
+        },
+        "tokens": {
+          "prompt_tokens_total": 1196852,
+          "completion_tokens_total": 459492,
+          "prompt_tokens_mean": 689.828242074928,
+          "completion_tokens_mean": 264.83688760806916,
+          "n_llm_calls": 1735,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_only": 1735
+        }
+      },
+      "Router": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.8128425998433829,
+        "param_F1": 0.7696562623468984,
+        "hit_F": 0.9992169146436961,
+        "p_at_hit": 0.8134796238244514,
+        "false_hit_on_A": 0.9978165938864629,
+        "error_wrong_value": 480,
+        "error_entity_swap": 63,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.881768953068592,
+            "hit_F": 0.9990974729241877,
+            "p_at_hit": 0.8825654923215899
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.3609467455621302,
+            "hit_F": 1.0,
+            "p_at_hit": 0.3609467455621302
+          }
+        },
+        "latency_ms": {
+          "mean": 953.3895074147016,
+          "p50": 29.648618125406756,
+          "p90": 2006.5035661031989,
+          "p99": 9513.790845979167
+        },
+        "tokens": {
+          "prompt_tokens_total": 205009,
+          "completion_tokens_total": 104295,
+          "prompt_tokens_mean": 118.16080691642651,
+          "completion_tokens_mean": 60.112391930835734,
+          "n_llm_calls": 291,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_only": 1444,
+          "lean_abstain": 291
+        }
+      },
+      "Router+Schema": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.8880187940485513,
+        "param_F1": 0.8374293599684582,
+        "hit_F": 0.9992169146436961,
+        "p_at_hit": 0.8887147335423198,
+        "false_hit_on_A": 0.9978165938864629,
+        "error_wrong_value": 303,
+        "error_entity_swap": 63,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.881768953068592,
+            "hit_F": 0.9990974729241877,
+            "p_at_hit": 0.8825654923215899
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.9289940828402367,
+            "hit_F": 1.0,
+            "p_at_hit": 0.9289940828402367
+          }
+        },
+        "latency_ms": {
+          "mean": 1572.5956683674185,
+          "p50": 36.35840875017493,
+          "p90": 2893.1405180258275,
+          "p99": 20400.402761231366
+        },
+        "tokens": {
+          "prompt_tokens_total": 427514,
+          "completion_tokens_total": 187207,
+          "prompt_tokens_mean": 246.4057636887608,
+          "completion_tokens_mean": 107.90028818443804,
+          "n_llm_calls": 601,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_only": 1134,
+          "lean_abstain": 200,
+          "router_schema_complex": 401
+        }
+      },
+      "HYBRID_FILL": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.7971808927173062,
+        "param_F1": 0.7451084786370291,
+        "hit_F": 0.9788566953797964,
+        "p_at_hit": 0.8144,
+        "false_hit_on_A": 0.9672489082969432,
+        "error_wrong_value": 497,
+        "error_entity_swap": 55,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.8664259927797834,
+            "hit_F": 0.9765342960288809,
+            "p_at_hit": 0.8872458410351202
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.3431952662721893,
+            "hit_F": 0.9940828402366864,
+            "p_at_hit": 0.34523809523809523
+          }
+        },
+        "latency_ms": {
+          "mean": 591.3034071530063,
+          "p50": 29.648618125406756,
+          "p90": 2285.446610673469,
+          "p99": 6430.307380104499
+        },
+        "tokens": {
+          "prompt_tokens_total": 50544,
+          "completion_tokens_total": 66593,
+          "prompt_tokens_mean": 29.131988472622478,
+          "completion_tokens_mean": 38.3821325648415,
+          "n_llm_calls": 291,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_hit": 1444,
+          "hybrid_fill": 249,
+          "hybrid_fill_abstain": 42
+        }
+      },
+      "HYBRID_FILL+Schema": {
+        "n": 1735,
+        "n_F": 0,
+        "exact_F": 0.8770555990602976,
+        "param_F1": 0.7892958507906473,
+        "hit_F": 0.9765074393108849,
+        "p_at_hit": 0.8981555733761026,
+        "false_hit_on_A": 0.9235807860262009,
+        "error_wrong_value": 298,
+        "error_entity_swap": 57,
+        "by_complexity": {
+          "normal": {
+            "n": 1333,
+            "n_F": 0,
+            "exact_F": 0.8673285198555957,
+            "hit_F": 0.973826714801444,
+            "p_at_hit": 0.8906394810009268
+          },
+          "complex": {
+            "n": 402,
+            "n_F": 0,
+            "exact_F": 0.9408284023668639,
+            "hit_F": 0.9940828402366864,
+            "p_at_hit": 0.9464285714285714
+          }
+        },
+        "latency_ms": {
+          "mean": 1103.0854101339794,
+          "p50": 36.35840875017493,
+          "p90": 2818.235322953548,
+          "p99": 7954.913265166286
+        },
+        "tokens": {
+          "prompt_tokens_total": 95108,
+          "completion_tokens_total": 111303,
+          "prompt_tokens_mean": 54.81729106628242,
+          "completion_tokens_mean": 64.15158501440922,
+          "n_llm_calls": 601,
+          "n_errors": 0
+        },
+        "routed_counts": {
+          "spancall_hit": 1134,
+          "hybrid_fill_schema": 536,
+          "hybrid_fill_schema_abstain": 65
+        }
+      }
+    }
+  }
+}

@@ -561,6 +561,41 @@ class LeanResolver(BaseResolver):
             if backbone is not None:
                 self.encoder = backbone
 
+    def _residual_context_budget(
+        self,
+        schemas: Sequence[ToolDefinition],
+        utterance: str,
+        now: Any = None,
+    ) -> int:
+        """Compute effective token budget for ``<|ctx_recent|>`` within ``max_seq_len``.
+
+        Preserves the R2 ``min(context_budget_tokens, max(64, max_seq_len // 2))``
+        contract for ``<= 4096`` windows (and avoids double-tokenization when the
+        configured budget already fits in ``max_seq_len // 2``). For >4K windows
+        (e.g. ModernBERT-large at 8192), expands up to the true residual capacity
+        ``max_seq_len - base_tokens - 128``.
+        """
+        half_cap = max(64, int(self.max_seq_len) // 2)
+        if int(self.max_seq_len) <= 4096 or int(self.context_budget_tokens) <= half_cap:
+            return min(int(self.context_budget_tokens), half_cap)
+        base_tokens = 0
+        try:
+            base_out = build_input_multi(
+                [tooldef_to_template_tool(s) for s in schemas],
+                utterance,
+                recent_context=[],
+                now=_to_date(now),
+            )
+            if self.tokenizer is not None and type(self.tokenizer).__name__ != "FakeTokenizer":
+                ids, _ = tokenize_offset_mapping(base_out, self.tokenizer, max_len=self.max_seq_len)
+                base_tokens = len(ids)
+            else:
+                base_tokens = max(1, len(getattr(base_out, "text", str(base_out))) // 4)
+        except Exception:
+            base_tokens = max(64, int(self.max_seq_len) // 4)
+        residual = max(half_cap, int(self.max_seq_len) - int(base_tokens) - 128)
+        return min(int(self.context_budget_tokens), residual)
+
     def predict_tool(
         self,
         candidate_schemas: List[ToolDefinition],
@@ -611,7 +646,7 @@ class LeanResolver(BaseResolver):
                 "tool_call_threshold": None,
             }
 
-        eff_budget = min(self.context_budget_tokens, max(64, self.max_seq_len // 2))
+        eff_budget = self._residual_context_budget(candidate_schemas, utterance, now=now)
         selected_recent, _ = select_recent_context(
             recent_context or [],
             candidate_schemas,
@@ -758,7 +793,7 @@ class LeanResolver(BaseResolver):
             )
 
         t0 = time.perf_counter()
-        eff_budget = min(self.context_budget_tokens, max(64, self.max_seq_len // 2))
+        eff_budget = self._residual_context_budget(candidate_schemas, utterance, now=now)
         selected_recent, ctx_features = select_recent_context(
             recent_context or [],
             candidate_schemas,
@@ -1127,7 +1162,7 @@ class LeanResolver(BaseResolver):
             # ``eff_budget`` is reported, never silent: R2 was that the resolver
             # quietly halved ``context_budget_tokens`` so inference evicted rows
             # the configured budget said were affordable.
-            eff_budget = min(self.context_budget_tokens, max(64, self.max_seq_len // 2))
+            eff_budget = self._residual_context_budget(render_schemas, utterance, now=now)
             selected_recent, ctx_features = select_recent_context(
                 recent_context or [],
                 render_schemas,

@@ -389,3 +389,167 @@ def test_eval_tau_bench_cli_writes_traces_and_summary(tmp_path: Path) -> None:
     assert all(row["success_rate"] == 1.0 for row in summary)
     trace_lines = (tmp_path / "traces_router_schema.jsonl").read_text(encoding="utf-8").strip().splitlines()
     assert len(trace_lines) == 3
+
+
+# --------------------------------------------------------------------------- #
+# Phase 1-2 Upgrades: pre-H1 masking, PREFETCH_ROUTER, virtual tools, quotas
+# --------------------------------------------------------------------------- #
+class _SchemaAwareResolver:
+    """Resolver stub that records candidate_schemas passed by the router."""
+
+    def __init__(self, handler: Any) -> None:
+        self.handler = handler
+        self.seen_candidate_names: List[List[str]] = []
+
+    def try_resolve_candidates(
+        self,
+        candidate_schemas: List[ToolDefinition],
+        utterance: str,
+        recent_context: Optional[List[Dict[str, Any]]] = None,
+        now: Any = None,
+    ) -> ResolveResult:
+        names = [t.name for t in candidate_schemas]
+        self.seen_candidate_names.append(names)
+        return self.handler(candidate_schemas, utterance, recent_context)
+
+
+def test_pre_h1_mask_excludes_high_risk_and_complex_tools_and_retries_non_dup() -> None:
+    tools = make_tau_retail_tools()
+    seen_calls = 0
+
+    def _handler(cands: List[ToolDefinition], utt: str, ctx: Any) -> ResolveResult:
+        nonlocal seen_calls
+        seen_calls += 1
+        names = {t.name for t in cands}
+        # Forbidden high-risk and complex array tools were masked before H1.
+        assert "cancel_pending_order" not in names
+        assert "return_delivered_order_items" not in names
+        assert "modify_pending_order_items" not in names
+        # First pass picks already-executed find_user_id_by_name_zip; retry picks get_order_details.
+        if "find_user_id_by_name_zip" in names:
+            return ResolveResult(
+                hit=True,
+                tool_name="find_user_id_by_name_zip",
+                payload={"first_name": "Yusuf", "last_name": "Rossi", "zip": "10003"},
+            )
+        return ResolveResult(hit=True, tool_name="get_order_details", payload={"order_id": "#W1001"})
+
+    resolver = _SchemaAwareResolver(_handler)
+    backend = _ScriptedBackend([])
+    router = ToolCallRouter(
+        resolver=resolver,  # type: ignore[arg-type]
+        llm_backend=backend,
+        mode=RouterMode.ROUTER_SCHEMA,
+        skip_risk_tiers=("high",),
+    )
+    executed = {('find_user_id_by_name_zip', '{"first_name": "Yusuf", "last_name": "Rossi", "zip": "10003"}')}
+    res, step = router.route_turn("Check #W1001", [], tools, executed_calls=executed)
+    assert seen_calls == 2
+    assert res["hit"] is True
+    assert res["spancall"] is True
+    assert res["tool_name"] == "get_order_details"
+    assert step is not None and step.decision == RoutingDecision.SPANCALL_HIT
+
+
+def test_prefetch_router_extracts_multiple_and_chains_on_tool_output() -> None:
+    # Task 2: "Please look up my account using my email mei.chen@example.com and tell me my recent orders."
+    # Turn 0 prefetch extracts find_user_id_by_email -> returns user_id -> event-driven chain
+    # unlocks get_user_details(user_id) -> task succeeds with 0 LLM tool-calling turns needed!
+    task = build_simple_tau_retail_suite()[1]
+
+    def _handler(cands: List[ToolDefinition], utt: str, ctx: Any) -> ResolveResult:
+        names = {t.name for t in cands}
+        if "find_user_id_by_email" in names:
+            return ResolveResult(
+                hit=True,
+                tool_name="find_user_id_by_email",
+                payload={"email": "mei.chen@example.com"},
+            )
+        if "get_user_details" in names and any(
+            "mei_chen_4412" in str(r.get("value", "")) for r in (ctx or [])
+        ):
+            return ResolveResult(
+                hit=True,
+                tool_name="get_user_details",
+                payload={"user_id": "mei_chen_4412"},
+            )
+        return ResolveResult(hit=False, abstain_reason="no_more")
+
+    resolver = _SchemaAwareResolver(_handler)
+    backend = _ScriptedBackend([{"tool_name": None, "arguments": None, "text": "Here are your orders."}])
+    router = ToolCallRouter(
+        resolver=resolver,  # type: ignore[arg-type]
+        llm_backend=backend,
+        mode=RouterMode.PREFETCH_ROUTER,
+        variant=IntegrationVariant.S_INJECT,
+        skip_risk_tiers=("high",),
+    )
+    env = SimpleTauRetailEnvironment(goal_checker=task.goal_checker)
+    loop = ReActAgentLoop(router=router, environment=env, max_turns=6, prevent_duplicate_calls=True)
+    tr = loop.run_task(task.instruction, task.task_id, user_simulator=ScriptedUserSimulator(task.user_replies))
+    assert tr.task_success is True
+    assert tr.total_spancall_calls == 2
+    assert tr.total_llm_calls == 1
+    assert tr.steps[0].spancall_features.get("prefetch") is True
+    assert tr.steps[1].spancall_features.get("event_chained") is True
+    assert tr.steps[2].selected_tool is None
+
+
+def test_virtual_routing_tools_reply_strips_schemas_and_delegate_keeps_schemas() -> None:
+    tools = make_tau_retail_tools()
+    resolver = _ScriptedResolver([
+        ResolveResult(hit=True, tool_name="reply_to_user", payload={}),
+        ResolveResult(hit=True, tool_name="delegate_to_llm", payload={}),
+    ])
+    backend = _ScriptedBackend([
+        {"tool_name": None, "arguments": None, "text": "Your order #W1001 is pending.", "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+        {"tool_name": "cancel_pending_order", "arguments": {"order_id": "#W1001", "reason": "ordered by mistake"}, "usage": {"prompt_tokens": 80, "completion_tokens": 12}},
+    ])
+    router = ToolCallRouter(
+        resolver=resolver,  # type: ignore[arg-type]
+        llm_backend=backend,
+        mode=RouterMode.ROUTER_SCHEMA,
+        skip_risk_tiers=("high",),
+        virtual_routing_tools=True,
+    )
+    res1, step1 = router.route_turn("Thanks!", [], tools)
+    assert res1["virtual_route"] == "reply_to_user"
+    assert backend.calls[0]["tools"] == []
+    assert step1 is not None and step1.decision == RoutingDecision.SPANCALL_REPLY_ROUTE
+
+    res2, step2 = router.route_turn("Yes, cancel it.", [], tools)
+    assert res2["virtual_route"] == "delegate_to_llm"
+    assert len(backend.calls[1]["tools"]) == len(tools)
+    assert step2 is not None and step2.decision == RoutingDecision.SPANCALL_DELEGATE_ROUTE
+
+
+def test_select_recent_context_per_tool_quota_preserves_older_ids() -> None:
+    from spancall.agent.context import select_recent_context
+
+    tools = make_tau_retail_tools()
+    rows = [
+        {"key": "t0_find_user_id_by_email_user_id", "value": "mei_chen_4412", "source": "tool_output"},
+    ]
+    # Add 25 verbose rows from a single later tool call.
+    for i in range(25):
+        rows.append({
+            "key": f"t2_get_product_details_variants.{i}.note",
+            "value": f"long descriptive filler text number {i}",
+            "source": "tool_output",
+        })
+    selected, _ = select_recent_context(rows, tools, k_recent=15, context_budget_tokens=4096, max_rows_per_tool=8)
+    keys = [r["key"] for r in selected]
+    assert "t0_find_user_id_by_email_user_id" in keys
+    t2_rows = [k for k in keys if k.startswith("t2_get_product_details")]
+    assert len(t2_rows) <= 8
+
+
+def test_simple_tau_retail_prefetch_router_all_10_tasks() -> None:
+    summaries, _ = run_simple_tau_retail(
+        resolver=NoOpResolver(),
+        backend=DeterministicTauRetailBackend(),
+        modes=["prefetch_router"],
+        skip_risk_tiers=("high",),
+    )
+    assert len(summaries) == 1
+    assert summaries[0]["success_rate"] == 1.0

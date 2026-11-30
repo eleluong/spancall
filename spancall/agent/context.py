@@ -229,12 +229,46 @@ def _extract_tool_keywords(tools: Sequence[Any]) -> Set[str]:
     return keywords
 
 
+def extract_output_keys(output: Any) -> Set[str]:
+    """Return top-level and leaf field names from a structured tool output."""
+    parsed: Any = output
+    if isinstance(output, str):
+        trimmed = output.strip()
+        if (trimmed.startswith("{") and trimmed.endswith("}")) or (
+            trimmed.startswith("[") and trimmed.endswith("]")
+        ):
+            try:
+                parsed = json.loads(trimmed)
+            except Exception:
+                return set()
+        else:
+            return set()
+    keys: Set[str] = set()
+    if isinstance(parsed, dict):
+        for k, v in parsed.items():
+            keys.add(str(k))
+            if isinstance(v, (dict, list)):
+                keys.update(extract_output_keys(v))
+    elif isinstance(parsed, list):
+        for item in parsed[:5]:
+            if isinstance(item, (dict, list)):
+                keys.update(extract_output_keys(item))
+    return keys
+
+
+def _tool_output_group(key: str) -> Optional[str]:
+    """Extract the unique ``t{turn_idx}`` message prefix from a flattened tool_output key."""
+    m = re.match(r"^(t\d+)_", key)
+    return m.group(1) if m else None
+
+
 def select_recent_context(
     rows: Sequence[Any],
     tools: Sequence[Any],
     k_recent: int = 32,
     context_budget_tokens: int = 16384,
     tokenizer: Optional[Any] = None,
+    max_rows_per_tool: int = 12,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Select and budget recent_context rows according to R6 / R7 rules.
 
@@ -242,8 +276,11 @@ def select_recent_context(
     2. Normalize keys (identifier-safe) and values (single-line, control-char free).
     3. Deduplicate identical (key, value) pairs preserving order.
     4. Relevance scoring: mark rows that share word overlap with packed tools.
-    5. Keep all relevant rows plus the k_recent most recent rows.
-    6. Token budget: evict whole oldest rows until the rendered recent block fits context_budget_tokens.
+    5. Per-tool-call quota: cap each ``tool_output`` group at ``max_rows_per_tool``
+       (prioritizing relevant / compact scalar rows) so one verbose JSON response
+       never evicts earlier ``user_id`` / ``order_id`` rows.
+    6. Keep all relevant rows plus the k_recent most recent rows.
+    7. Token budget: evict whole oldest rows until the rendered recent block fits context_budget_tokens.
        Never truncate individual row values (a truncated id is an invalid id).
     """
     valid_rows: List[Dict[str, Any]] = []
@@ -279,6 +316,29 @@ def select_recent_context(
         row_text = f"{r.get('key', '')} {r.get('value', '')}".lower()
         words = re.findall(r"[A-Za-z0-9_]+", row_text)
         return any(w in keywords for w in words)
+
+    if max_rows_per_tool > 0:
+        grouped_indices: Dict[str, List[int]] = {}
+        for idx, r in enumerate(valid_rows):
+            if r.get("source") == "tool_output":
+                grp = _tool_output_group(r.get("key", ""))
+                if grp:
+                    grouped_indices.setdefault(grp, []).append(idx)
+        dropped_indices: Set[int] = set()
+        for grp, idxs in grouped_indices.items():
+            if len(idxs) <= max_rows_per_tool:
+                continue
+            # Prioritize relevant rows first, then shorter scalar values, preserving order.
+            ranked = sorted(
+                idxs,
+                key=lambda i: (0 if _is_relevant(valid_rows[i]) else 1, len(valid_rows[i].get("value", "")), i),
+            )
+            kept = set(ranked[:max_rows_per_tool])
+            for i in idxs:
+                if i not in kept:
+                    dropped_indices.add(i)
+        if dropped_indices:
+            valid_rows = [r for i, r in enumerate(valid_rows) if i not in dropped_indices]
 
     relevant_indices = {i for i, r in enumerate(valid_rows) if _is_relevant(r)}
     recent_indices = set(range(max(0, len(valid_rows) - k_recent), len(valid_rows)))

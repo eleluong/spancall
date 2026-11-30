@@ -19,6 +19,14 @@ fair_hermes_eval,hermes,1-2,router:openai-gpt-oss-120b,1583,1165,0.8412017167381
 fair_hermes_eval,hermes,3-5,router:openai-gpt-oss-120b,151,112,0.36607142857142855,0.6148867313915858
 fair_hermes_eval,hermes,6-10,router:openai-gpt-oss-120b,1,0,0.0,0.0
 fair_hermes_eval,hermes,shared_1-5,router:openai-gpt-oss-120b,1734,1277,0.7995301487862176,0.8624562695636164
+fair_hermes_eval,hermes,1-2,llm:qwen3.8-flash,1583,1165,0.3802575107296137,0.564137308039747
+fair_hermes_eval,hermes,3-5,llm:qwen3.8-flash,151,112,0.7678571428571429,0.8681672025723473
+fair_hermes_eval,hermes,6-10,llm:qwen3.8-flash,1,0,0.0,0.0
+fair_hermes_eval,hermes,shared_1-5,llm:qwen3.8-flash,1734,1277,0.4142521534847298,0.6015841584158416
+fair_hermes_eval,hermes,1-2,router:qwen3.8-flash,1583,1165,0.8472103004291845,0.8962362237471407
+fair_hermes_eval,hermes,3-5,router:qwen3.8-flash,151,112,0.35714285714285715,0.6146341463414634
+fair_hermes_eval,hermes,6-10,router:qwen3.8-flash,1,0,0.0,0.0
+fair_hermes_eval,hermes,shared_1-5,router:qwen3.8-flash,1734,1277,0.8042286609240408,0.864306784660767
 fair_xlam_eval,xlam,1-2,spancall_v3_3,713,512,0.77734375,0.8060135790494666
 fair_xlam_eval,xlam,3-5,spancall_v3_3,856,637,0.7582417582417582,0.7882789929839041
 fair_xlam_eval,xlam,6-10,spancall_v3_3,166,128,0.7578125,0.807531380753138
@@ -39,3 +47,11 @@ fair_xlam_eval,xlam,1-2,router:openai-gpt-oss-120b,713,512,0.830078125,0.8494279
 fair_xlam_eval,xlam,3-5,router:openai-gpt-oss-120b,856,637,0.8116169544740973,0.8380363355237728
 fair_xlam_eval,xlam,6-10,router:openai-gpt-oss-120b,166,128,0.7578125,0.8456913827655311
 fair_xlam_eval,xlam,shared_1-5,router:openai-gpt-oss-120b,1569,1149,0.8198433420365535,0.8432523051131602
+fair_xlam_eval,xlam,1-2,llm:qwen3.8-flash,713,512,0.78125,0.824134705332086
+fair_xlam_eval,xlam,3-5,llm:qwen3.8-flash,856,637,0.7990580847723705,0.830307813733228
+fair_xlam_eval,xlam,6-10,llm:qwen3.8-flash,166,128,0.78125,0.8127490039840637
+fair_xlam_eval,xlam,shared_1-5,llm:qwen3.8-flash,1569,1149,0.7911227154046997,0.8274828767123288
+fair_xlam_eval,xlam,1-2,router:qwen3.8-flash,713,512,0.830078125,0.8456986800182067
+fair_xlam_eval,xlam,3-5,router:qwen3.8-flash,856,637,0.8084772370486656,0.8360971847281141
+fair_xlam_eval,xlam,6-10,router:qwen3.8-flash,166,128,0.765625,0.8463073852295409
+fair_xlam_eval,xlam,shared_1-5,router:qwen3.8-flash,1569,1149,0.8181026979982594,0.8405010438413361

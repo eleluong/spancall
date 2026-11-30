@@ -1,6 +1,6 @@
 # SpanCall Lean v3.3 — Benchmark Report
 
-> **Audit:** ⚠️ PASS_WITH_LLM_ERRORS (247 LLM API errors) · **Commit:** `e568daf` · **Eval:** `data/eval_v3_3` (1:1 matched Hermes & xLAM) · **Bootstrap:** `10,000` resamples
+> **Audit:** ⚠️ PASS_WITH_LLM_ERRORS (247 LLM API errors) · **Commit:** `42d53c2` · **Eval:** `data/eval_v3_3` (1:1 matched Hermes & xLAM) · **Bootstrap:** `10,000` resamples
 
 ---
 
@@ -17,16 +17,20 @@ Both `fair_hermes_eval` and `fair_xlam_eval` have **identical** size and `(cohor
 | **Router** (`SC + google-gemma-4-26b-a4b-it`) | 80.1% | 81.5% | **80.8%** | 86.1% | 84.1% | **85.1%** |
 | LLM (`openai-gpt-oss-120b`) | 42.0% | 77.7% | **59.8%** | 60.9% | 82.1% | **71.5%** |
 | **Router** (`SC + openai-gpt-oss-120b`) | 80.0% | 81.4% | **80.7%** | 86.2% | 84.3% | **85.3%** |
+| LLM (`qwen3.8-flash`) | 41.4% | 79.0% | **60.2%** | 60.2% | 82.6% | **71.4%** |
+| **Router** (`SC + qwen3.8-flash`) | 80.4% | 81.3% | **80.9%** | 86.4% | 84.1% | **85.3%** |
 
 ### 1b. Speed, Cost & Safety (Macro Average across Hermes + xLAM)
 
 | System | Mean Lat. (`p50` / `p90`) | Speedup vs. LLM | Tokens / Row (`in + out`) | Token Savings | LLM Calls | `hit_F` | `false_hit_A` | API Errs |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **SpanCall v3.3** (fast path) | 77.0 ms (`48.1` / `122.1`) | **38.8–91.3×** | 0.0 (`0+0`) | **100.0%** | 0.0% | 88.1% | 66.4% | 0 |
+| **SpanCall v3.3** (fast path) | 77.0 ms (`48.1` / `122.1`) | **38.8–94.8×** | 0.0 (`0+0`) | **100.0%** | 0.0% | 88.1% | 66.4% | 0 |
 | LLM (`google-gemma-4-26b-a4b-it`) | 7025.6 ms (`6414.1` / `11776.4`) | 1.0× | 443.4 (`400+44`) | 0.0% | 100.0% | 83.8% | 89.5% | 175 |
 | **Router** (`SC + google-gemma-4-26b-a4b-it`) | 1364.0 ms (`56.9` / `6618.6`) | **5.2×** | 88.1 (`75+13`) | **80.1%** | 17.6% | 99.3% | 97.5% | 32 |
 | LLM (`openai-gpt-oss-120b`) | 2986.7 ms (`1112.8` / `8995.1`) | 1.0× | 499.9 (`368+132`) | 0.0% | 100.0% | 87.0% | 87.9% | 72 |
 | **Router** (`SC + openai-gpt-oss-120b`) | 657.2 ms (`56.9` / `1384.4`) | **4.5×** | 101.8 (`69+33`) | **79.6%** | 17.6% | 99.3% | 96.5% | 13 |
+| LLM (`qwen3.8-flash`) | 7297.9 ms (`2640.8` / `17964.5`) | 1.0× | 1252.0 (`694+558`) | 0.0% | 100.0% | 91.0% | 95.3% | 0 |
+| **Router** (`SC + qwen3.8-flash`) | 1396.0 ms (`56.9` / `2832.5`) | **5.2×** | 228.7 (`128+101`) | **81.7%** | 17.6% | 99.7% | 99.1% | 0 |
 
 ### 1c. Paired Bootstrap 95% CIs (`exact_F` Delta)
 
@@ -36,35 +40,39 @@ Both `fair_hermes_eval` and `fair_xlam_eval` have **identical** size and `(cohor
 | Hermes | `router:google-gemma-4-26b-a4b-it - llm:google-gemma-4-26b-a4b-it` | 1277 | **+41.1 pp** | `[+37.43, +44.71] pp` | ✅ Yes |
 | Hermes | `spancall_v3_3 - llm:openai-gpt-oss-120b` | 1277 | **+32.3 pp** | `[+28.35, +36.41] pp` | ✅ Yes |
 | Hermes | `router:openai-gpt-oss-120b - llm:openai-gpt-oss-120b` | 1277 | **+38.0 pp** | `[+34.30, +41.58] pp` | ✅ Yes |
+| Hermes | `spancall_v3_3 - llm:qwen3.8-flash` | 1277 | **+32.9 pp** | `[+28.82, +36.96] pp` | ✅ Yes |
+| Hermes | `router:qwen3.8-flash - llm:qwen3.8-flash` | 1277 | **+39.0 pp** | `[+35.32, +42.68] pp` | ✅ Yes |
 | xLAM | `spancall_v3_3 - llm:google-gemma-4-26b-a4b-it` | 1277 | **-1.2 pp** | `[-4.23, +1.88] pp` | — Tie |
 | xLAM | `router:google-gemma-4-26b-a4b-it - llm:google-gemma-4-26b-a4b-it` | 1277 | **+3.8 pp** | `[+1.02, +6.58] pp` | ✅ Yes |
 | xLAM | `spancall_v3_3 - llm:openai-gpt-oss-120b` | 1277 | **-1.1 pp** | `[-4.07, +1.96] pp` | — Tie |
 | xLAM | `router:openai-gpt-oss-120b - llm:openai-gpt-oss-120b` | 1277 | **+3.7 pp** | `[+0.94, +6.42] pp` | ✅ Yes |
+| xLAM | `spancall_v3_3 - llm:qwen3.8-flash` | 1277 | **-2.4 pp** | `[-5.32, +0.47] pp` | — Tie |
+| xLAM | `router:qwen3.8-flash - llm:qwen3.8-flash` | 1277 | **+2.3 pp** | `[-0.31, +4.93] pp` | — Tie |
 
 ---
 
 ## 2. Normal vs. Complex Calls (`exact_F` Side by Side)
 
-| Corpus | Type | $n_F$ | SpanCall v3.3 | LLM (google-gemma-4-26b-a4b-it) | Router (google-gemma-4-26b-a4b-it) | LLM (openai-gpt-oss-120b) | Router (openai-gpt-oss-120b) | Δ (`SpanCall − LLM`) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hermes | Normal | 1108 | 79.8% | 36.0% | **86.4%** | 39.7% | 86.1% | +43.8 pp |
-| Hermes | Complex | 169 | 38.5% | **58.6%** | 39.1% | 56.8% | 39.6% | -20.1 pp |
-| xLAM | Normal | 1108 | 84.0% | 75.5% | **88.4%** | 75.5% | **88.4%** | +8.5 pp |
-| xLAM | Complex | 169 | 27.8% | **92.3%** | 36.7% | **92.3%** | 35.5% | -64.5 pp |
+| Corpus | Type | $n_F$ | SpanCall v3.3 | LLM (google-gemma-4-26b-a4b-it) | Router (google-gemma-4-26b-a4b-it) | LLM (openai-gpt-oss-120b) | Router (openai-gpt-oss-120b) | LLM (qwen3.8-flash) | Router (qwen3.8-flash) | Δ (`SpanCall − LLM`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hermes | Normal | 1108 | 79.8% | 36.0% | 86.4% | 39.7% | 86.1% | 39.4% | **86.6%** | +43.8 pp |
+| Hermes | Complex | 169 | 38.5% | **58.6%** | 39.1% | 56.8% | 39.6% | 55.0% | 39.6% | -20.1 pp |
+| xLAM | Normal | 1108 | 84.0% | 75.5% | **88.4%** | 75.5% | **88.4%** | 76.9% | 88.2% | +8.5 pp |
+| xLAM | Complex | 169 | 27.8% | 92.3% | 36.7% | 92.3% | 35.5% | **92.9%** | 36.1% | -64.5 pp |
 
 ---
 
 ## 3. Tool-Count Bucket Breakdown (`exact_F` Side by Side)
 
-| Corpus | Tools | $n_F$ | SpanCall v3.3 | LLM (google-gemma-4-26b-a4b-it) | Router (google-gemma-4-26b-a4b-it) | LLM (openai-gpt-oss-120b) | Router (openai-gpt-oss-120b) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hermes | `1-2` | 1165 | 78.2% | 36.0% | **84.4%** | 38.6% | 84.1% |
-| Hermes | `3-5` | 112 | 33.9% | 70.5% | 35.7% | **76.8%** | 36.6% |
-| Hermes | **`shared 1-5`** | 1277 | 74.3% | 39.0% | **80.1%** | 42.0% | 80.0% |
-| xLAM | `1-2` | 512 | 77.7% | 77.1% | **83.6%** | 77.0% | 83.0% |
-| xLAM | `3-5` | 637 | 75.8% | 79.0% | **81.2%** | 78.3% | **81.2%** |
-| xLAM | `6-10` | 128 | 75.8% | 74.2% | 75.0% | **77.3%** | 75.8% |
-| xLAM | **`shared 1-5`** | 1149 | 76.7% | 78.2% | **82.2%** | 77.7% | 82.0% |
+| Corpus | Tools | $n_F$ | SpanCall v3.3 | LLM (google-gemma-4-26b-a4b-it) | Router (google-gemma-4-26b-a4b-it) | LLM (openai-gpt-oss-120b) | Router (openai-gpt-oss-120b) | LLM (qwen3.8-flash) | Router (qwen3.8-flash) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hermes | `1-2` | 1165 | 78.2% | 36.0% | 84.4% | 38.6% | 84.1% | 38.0% | **84.7%** |
+| Hermes | `3-5` | 112 | 33.9% | 70.5% | 35.7% | **76.8%** | 36.6% | **76.8%** | 35.7% |
+| Hermes | **`shared 1-5`** | 1277 | 74.3% | 39.0% | 80.1% | 42.0% | 80.0% | 41.4% | **80.4%** |
+| xLAM | `1-2` | 512 | 77.7% | 77.1% | **83.6%** | 77.0% | 83.0% | 78.1% | 83.0% |
+| xLAM | `3-5` | 637 | 75.8% | 79.0% | **81.2%** | 78.3% | **81.2%** | 79.9% | 80.8% |
+| xLAM | `6-10` | 128 | 75.8% | 74.2% | 75.0% | 77.3% | 75.8% | **78.1%** | 76.6% |
+| xLAM | **`shared 1-5`** | 1149 | 76.7% | 78.2% | **82.2%** | 77.7% | 82.0% | 79.1% | 81.8% |
 
 ---
 
@@ -131,7 +139,7 @@ Backbone: `answerdotai/ModernBERT-large` · Balanced 1:1 train: Hermes `19,096` 
 
 - **Manifest SHA256:** `3a78c8fcb5fcb6b7f29deee7d68e27612173652483e0e0753a4403846f3bc534`
 - **Template Stamp:** `1e62a355a351ae531c64f137a5d66cf873de81c2987829243a1559cda6b25cf2`
-- **Generated (UTC):** `2026-11-20T06:35:58.960842+00:00`
+- **Generated (UTC):** `2026-11-30T02:53:58.748517+00:00`
 
 | Split | Tier | Corpus | `n` | SHA256 (prefix) |
 | :--- | :--- | :--- | ---: | :---: |

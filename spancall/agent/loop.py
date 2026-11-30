@@ -124,6 +124,8 @@ class ReActAgentLoop(BaseAgentLoop):
 
         self.environment.reset()
         executed_calls: Set[Tuple[str, str]] = set()
+        last_user_msg_idx = -1
+        pending_chain_keys: Set[str] = set()
         for turn in range(self.max_turns):
             if self.legacy_context:
                 turn_utterance = task_instruction if turn == 0 else ""
@@ -132,6 +134,7 @@ class ReActAgentLoop(BaseAgentLoop):
                 recent_features = {}
             else:
                 from spancall.agent.context import (
+                    extract_output_keys,
                     latest_user_utterance,
                     rows_from_messages,
                     select_recent_context,
@@ -156,18 +159,117 @@ class ReActAgentLoop(BaseAgentLoop):
                     tokenizer=self.tokenizer,
                 )
 
-            # ---- route this turn ------------------------------------------ #
-            route_kwargs: Dict[str, Any] = {
-                "utterance": turn_utterance,
-                "messages": messages,
-                "available_tools": self.environment.get_available_tools(),
-                "session_context": turn_context,
-            }
-            if self.prevent_duplicate_calls:
-                route_kwargs["executed_calls"] = executed_calls
-            result, step = self.router.route_turn(**route_kwargs)
+            available_tools = self.environment.get_available_tools()
+            cur_user_msg_idx = max(
+                (idx for idx, m in enumerate(messages) if m.get("role") == "user"),
+                default=-1,
+            )
+
+            # ---- PREFETCH_ROUTER: speculative read-only prefetch + chaining - #
+            if mode == RouterMode.PREFETCH_ROUTER:
+                is_new_user_turn = cur_user_msg_idx > last_user_msg_idx
+                if is_new_user_turn:
+                    last_user_msg_idx = cur_user_msg_idx
+                    prefetched = self.router.prefetch_read_only_calls(
+                        turn_utterance,
+                        available_tools,
+                        session_context=turn_context,
+                        executed_calls=executed_calls,
+                    )
+                    for pf_res, pf_step in prefetched:
+                        pf_step.turn_index = len(trace.steps)
+                        pf_step.context_trimmed = trimmed_count
+                        new_keys = self._execute_tool_step(
+                            pf_res, pf_step, messages, variant, executed_calls, available_tools
+                        )
+                        pending_chain_keys.update(new_keys)
+                        trace.steps.append(pf_step)
+                        trace.total_spancall_calls += 1
+
+                # Event-driven chaining on newly surfaced tool_output keys (up to 2 hops).
+                for _ in range(2):
+                    if not pending_chain_keys:
+                        break
+                    chain_keys = set(pending_chain_keys)
+                    pending_chain_keys.clear()
+                    unlocked = [
+                        t for t in available_tools
+                        if str(getattr(t, "risk_tier", "low") or "low").lower() in ("low", "read_only", "")
+                        and any(
+                            getattr(p, "required", False) and p.name in chain_keys
+                            for p in (t.parameters or ())
+                        )
+                    ]
+                    if not unlocked:
+                        break
+                    if not self.legacy_context:
+                        traj_rows = rows_from_messages(messages, exclude_last_user=True)
+                        combined_rows = traj_rows + list(self.environment.session_context() or [])
+                        turn_context, recent_features = select_recent_context(
+                            combined_rows,
+                            tools=unlocked,
+                            k_recent=self.k_recent,
+                            context_budget_tokens=self.context_budget_tokens,
+                            tokenizer=self.tokenizer,
+                        )
+                    chained = self.router.prefetch_read_only_calls(
+                        turn_utterance,
+                        available_tools,
+                        session_context=turn_context,
+                        executed_calls=executed_calls,
+                        candidate_tools=unlocked,
+                        max_prefetch=2,
+                    )
+                    if not chained:
+                        break
+                    for ch_res, ch_step in chained:
+                        ch_step.turn_index = len(trace.steps)
+                        ch_step.context_trimmed = trimmed_count
+                        ch_step.spancall_features["event_chained"] = True
+                        new_keys = self._execute_tool_step(
+                            ch_res, ch_step, messages, variant, executed_calls, available_tools
+                        )
+                        pending_chain_keys.update(new_keys)
+                        trace.steps.append(ch_step)
+                        trace.total_spancall_calls += 1
+
+                if user_simulator is None and self.environment.evaluate_task_success():
+                    trace.task_completed = True
+                    trace.task_success = True
+                    break
+
+                # Now let the LLM handle policy, confirmation, high-risk writes, or prose.
+                if self.router.virtual_routing_tools:
+                    from spancall.agent.router import make_virtual_routing_tools
+                    v_tools = make_virtual_routing_tools()
+                    v_res = self.router.resolver.try_resolve_candidates(
+                        v_tools, turn_utterance, recent_context=turn_context
+                    )
+                    if v_res.hit and v_res.tool_name in {t.name for t in v_tools}:
+                        result, step = self.router._handle_virtual_route(
+                            turn_utterance, messages, available_tools, v_res, time.perf_counter()
+                        )
+                    else:
+                        result, step = self.router.llm_fallback_turn(
+                            turn_utterance, messages, available_tools
+                        )
+                else:
+                    result, step = self.router.llm_fallback_turn(
+                        turn_utterance, messages, available_tools
+                    )
+            else:
+                # ---- route this turn -------------------------------------- #
+                route_kwargs: Dict[str, Any] = {
+                    "utterance": turn_utterance,
+                    "messages": messages,
+                    "available_tools": available_tools,
+                    "session_context": turn_context,
+                }
+                if self.prevent_duplicate_calls:
+                    route_kwargs["executed_calls"] = executed_calls
+                result, step = self.router.route_turn(**route_kwargs)
             step = step or self._bare_trace(turn, turn_utterance, result)
-            step.turn_index = turn
+            step.turn_index = len(trace.steps) if mode == RouterMode.PREFETCH_ROUTER else turn
             step.context_trimmed = trimmed_count
             if isinstance(step.spancall_features, dict):
                 step.spancall_features.update(recent_features)
@@ -194,58 +296,11 @@ class ReActAgentLoop(BaseAgentLoop):
             trace.total_context_trimmed += trimmed_count
             stop_requested = False
             if result.get("hit"):
-                tool_name = str(result.get("tool_name") or "")
-                arguments = result.get("arguments") or {}
-                step.selected_tool = tool_name
-                step.tool_arguments = dict(arguments)
-                executed_calls.add(_canonical_call_key(tool_name, arguments))
-
-                # ---- synthesize assistant tool_calls message ---------------- #
-                if variant == IntegrationVariant.S_INJECT:
-                    call_id = str(result.get("call_id") or f"call_spancall_{turn}")
-                    inj = self.router.synthesize_injected_call(tool_name, arguments, call_id)
-                    if result.get("text"):
-                        inj["content"] = str(result["text"])
-                    if result.get("spancall"):
-                        step.spancall_features["injected_call_id"] = call_id
-                    messages.append(inj)
-                    tool_messages = [self.router.synthesize_tool_response(tool_name, None, call_id)]
-                else:
-                    tool_messages = []
-
-                # ---- execute the tool in the environment ------------------- #
-                exec_result: ToolExecutionResult = (
-                    self.environment.execute(tool_name, arguments)
+                new_keys = self._execute_tool_step(
+                    result, step, messages, variant, executed_calls, available_tools
                 )
-                step.tool_execution_success = exec_result.success
-                # If a mutation changed environment state, allow subsequent
-                # re-reads of read-only (non-high-risk) tools so legitimate
-                # verification lookups are not blocked by the duplicate guard.
-                if exec_result.state_changed and executed_calls:
-                    high_risk_names = {
-                        t.name
-                        for t in self.environment.get_available_tools()
-                        if str(getattr(t, "risk_tier", "low") or "low").lower() == "high"
-                    }
-                    executed_calls = {
-                        ck for ck in executed_calls if ck[0] in high_risk_names
-                    }
-                step.tool_output = (
-                    exec_result.output if isinstance(exec_result.output, str)
-                    else _stringify(exec_result.output)
-                )
-
-                # ---- append the tool response to history ------------------- #
-                content = step.tool_output if step.tool_output else ""
-                if tool_messages:
-                    tool_messages[0]["content"] = content
-                    messages.extend(tool_messages)
-                else:
-                    messages.append(
-                        self.router.synthesize_tool_response(tool_name, content)
-                    )
-                    if result.get("text"):
-                        messages.append({"role": "assistant", "content": str(result["text"])})
+                if mode == RouterMode.PREFETCH_ROUTER and not self.legacy_context:
+                    pending_chain_keys.update(new_keys)
             else:
                 # no tool call this turn: LLM prose, or SpanCall abstain
                 text = result.get("text") or (result.get("content") or "")
@@ -261,11 +316,18 @@ class ReActAgentLoop(BaseAgentLoop):
 
             trace.steps.append(step)
             trace.total_llm_calls += 1 if step.decision in (
-                RoutingDecision.LLM_FALLBACK, RoutingDecision.SHADOW_COMPARISON,
-                RoutingDecision.HYBRID_FILL) else 0
-            if step.decision in (
-                RoutingDecision.SPANCALL_HIT, RoutingDecision.SPANCALL_ABSTAIN,
+                RoutingDecision.LLM_FALLBACK,
+                RoutingDecision.SHADOW_COMPARISON,
                 RoutingDecision.HYBRID_FILL,
+                RoutingDecision.SPANCALL_REPLY_ROUTE,
+                RoutingDecision.SPANCALL_DELEGATE_ROUTE,
+            ) else 0
+            if step.decision in (
+                RoutingDecision.SPANCALL_HIT,
+                RoutingDecision.SPANCALL_ABSTAIN,
+                RoutingDecision.HYBRID_FILL,
+                RoutingDecision.SPANCALL_REPLY_ROUTE,
+                RoutingDecision.SPANCALL_DELEGATE_ROUTE,
             ):
                 trace.total_spancall_calls += 1
             trace.total_latency_ms += step.latency_ms
@@ -290,6 +352,59 @@ class ReActAgentLoop(BaseAgentLoop):
             # zero-turn degenerate: record the abstain for telemetry
             trace.steps.append(self._bare_trace(0, task_instruction, {"hit": False}))
         return trace
+
+    def _execute_tool_step(
+        self,
+        result: Dict[str, Any],
+        step: StepTrace,
+        messages: List[Dict[str, Any]],
+        variant: IntegrationVariant,
+        executed_calls: Set[Tuple[str, str]],
+        available_tools: List[Any],
+    ) -> Set[str]:
+        """Execute a tool call, append S_INJECT/tool messages, and return output keys."""
+        from spancall.agent.context import extract_output_keys
+
+        tool_name = str(result.get("tool_name") or "")
+        arguments = result.get("arguments") or {}
+        step.selected_tool = tool_name
+        step.tool_arguments = dict(arguments)
+        executed_calls.add(_canonical_call_key(tool_name, arguments))
+
+        if variant == IntegrationVariant.S_INJECT:
+            call_id = str(result.get("call_id") or f"call_spancall_{step.turn_index}")
+            inj = self.router.synthesize_injected_call(tool_name, arguments, call_id)
+            if result.get("text"):
+                inj["content"] = str(result["text"])
+            if result.get("spancall"):
+                step.spancall_features["injected_call_id"] = call_id
+            messages.append(inj)
+            tool_messages = [self.router.synthesize_tool_response(tool_name, None, call_id)]
+        else:
+            tool_messages = []
+
+        exec_result: ToolExecutionResult = self.environment.execute(tool_name, arguments)
+        step.tool_execution_success = exec_result.success
+        if exec_result.state_changed and executed_calls:
+            high_risk_names = {
+                t.name
+                for t in available_tools
+                if str(getattr(t, "risk_tier", "low") or "low").lower() == "high"
+            }
+            executed_calls.intersection_update({ck for ck in executed_calls if ck[0] in high_risk_names})
+        step.tool_output = (
+            exec_result.output if isinstance(exec_result.output, str)
+            else _stringify(exec_result.output)
+        )
+        content = step.tool_output if step.tool_output else ""
+        if tool_messages:
+            tool_messages[0]["content"] = content
+            messages.extend(tool_messages)
+        else:
+            messages.append(self.router.synthesize_tool_response(tool_name, content))
+            if result.get("text"):
+                messages.append({"role": "assistant", "content": str(result["text"])})
+        return extract_output_keys(exec_result.output)
 
     @staticmethod
     def _bare_trace(turn: int, user_input: str, result: Dict[str, Any]) -> StepTrace:

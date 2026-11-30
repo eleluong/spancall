@@ -50,23 +50,42 @@ This notebook implements **Stage 1 → Stage 2 → Stage 3** of `plans/agent_tau
 5. **Optional Official `tau-bench` Hook:** Ready-to-run cell for official `tau_bench` (`retail` / `airline`) via `TauBenchAgentAdapter`.
 """
     ),
-    _md("## 1. Environment Setup & Optional FlashAttention-2"),
+    _md("## 1. Pull Code from Git, Install Dependencies & Check GPU"),
     _code(
         """import os
 import subprocess
 import sys
 from pathlib import Path
 
+GIT_REPO_URL = "https://github.com/eleluong/spancall.git"
+GIT_BRANCH   = "main"
+
 # Set to True on Colab A100/L4/H100 (SM >= 8.0) if you want FlashAttention-2 unpadding.
 INSTALL_FLASH_ATTN = False
 
-# If running in Colab without the repo cloned yet, clone or cd into your workspace here.
-REPO_DIR = Path.cwd()
-if not (REPO_DIR / "spancall").is_dir():
-    print("Tip: cd into the multi_span_tool_calling repo root before running.")
+cwd = Path.cwd().resolve()
+if (cwd / "spancall" / "__init__.py").is_file():
+    PROJECT_ROOT = cwd
+elif (cwd.parent / "spancall" / "__init__.py").is_file():
+    PROJECT_ROOT = cwd.parent
+elif (cwd / "spancall" / "spancall" / "__init__.py").is_file():
+    PROJECT_ROOT = cwd / "spancall"
 else:
-    if str(REPO_DIR) not in sys.path:
-        sys.path.insert(0, str(REPO_DIR))
+    print(f"Cloning repository from {GIT_REPO_URL} (branch={GIT_BRANCH})...")
+    subprocess.check_call(["git", "clone", "--branch", GIT_BRANCH, GIT_REPO_URL])
+    PROJECT_ROOT = cwd / "spancall"
+
+os.chdir(PROJECT_ROOT)
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+if (PROJECT_ROOT / ".git").is_dir():
+    res = subprocess.run(["git", "pull", "origin", GIT_BRANCH], check=False)
+    if res.returncode != 0:
+        print("git pull note: continuing with local files")
+
+print(f"SpanCall project root: {PROJECT_ROOT}")
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-e", ".[model,data,agent]", "huggingface_hub", "openai"])
 
 if INSTALL_FLASH_ATTN:
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "flash-attn", "--no-build-isolation"])
@@ -90,39 +109,57 @@ print("auto attn_implementation:", resolve_attn_implementation("auto", device=de
 print("auto torch_dtype:", resolve_torch_dtype("auto", attn_implementation=resolve_attn_implementation("auto", device=device), device=device))
 """
     ),
-    _md("## 2. Configuration & API Credentials (No Hardcoded Secrets)"),
+    _md("## 2. Configuration, Credentials & Pull Model from Hugging Face"),
     _code(
         """from getpass import getpass
-from spancall.agent.backends.litellm_adapter import _load_dotenv_values
+from huggingface_hub import snapshot_download
 
 # --- SpanCall checkpoint & kernel config ---
-SPANCALL_CHECKPOINT = "convoicon/spancall-lean-v3-3"  # Hub repo or local checkpoint dir
+DEFAULT_HF_REPO     = "convoicon/spancall-lean-v3-3"
 ATTN_IMPLEMENTATION = "auto"   # "auto" | "flash_attention_2" | "sdpa" | "eager"
 TORCH_DTYPE         = None     # None keeps fp32 heads (v3.3 parity); FA2 auto-uses bf16 on encoder only
 
 # --- Agent & τ-bench evaluation config ---
 BACKEND        = "openai"      # "openai" (live LLM) | "deterministic" (offline smoke)
-MODES          = ["llm_only", "router_schema", "hybrid_fill_schema", "shadow"]
+MODES          = ["llm_only", "router_schema", "hybrid_fill_schema", "prefetch_router", "shadow"]
 SKIP_HIGH_RISK = True          # Route risk_tier='high' write tools to LLM for confirmation/policy
+VIRTUAL_ROUTING_TOOLS = False  # Set True to A/B test reply_to_user / delegate_to_llm virtual tools
 MAX_TURNS      = 12
 TASK_LIMIT     = 0             # 0 = all 10 Simple τ-bench Retail tasks
 OUT_DIR        = Path("results/agentic/tau_retail_v3_3")
 
-# Load .env if present; prompt only if BACKEND == "openai" and values are missing.
-env_vals = _load_dotenv_values(".env")
-BASE_URL = os.environ.get("BASE_URL") or env_vals.get("BASE_URL") or ""
-API_KEY = os.environ.get("API_KEY") or env_vals.get("API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
-LLM_MODEL = os.environ.get("BASE_LLM_MODEL") or env_vals.get("BASE_LLM_MODEL") or ""
+# Defaults matching .env.example (no default API_KEY / HF_TOKEN).
+DEFAULT_BASE_URL  = "https://api.novita.ai/openai/v1"
+DEFAULT_LLM_MODEL = "google/gemma-4-26b-a4b-it"
+
+SPANCALL_CHECKPOINT = input(f"HF model repo ID or local dir [{DEFAULT_HF_REPO}]: ").strip() or DEFAULT_HF_REPO
+HF_TOKEN = getpass("Hugging Face token [optional — Enter to skip]: ").strip()
+if HF_TOKEN:
+    os.environ["HF_TOKEN"] = HF_TOKEN
+    os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
 
 if BACKEND == "openai":
-    if not BASE_URL:
-        BASE_URL = input("OpenAI-compatible BASE_URL (leave blank for api.openai.com): ").strip()
-    if not LLM_MODEL:
-        LLM_MODEL = input("LLM_MODEL (e.g. gpt-4o-mini, google/gemma-4-26b-a4b-it): ").strip()
-    if not API_KEY:
-        API_KEY = getpass("API_KEY: ").strip()
+    BASE_URL = input(f"BASE_URL [{DEFAULT_BASE_URL}]: ").strip() or DEFAULT_BASE_URL
+    LLM_MODEL = input(f"LLM_MODEL [{DEFAULT_LLM_MODEL}]: ").strip() or DEFAULT_LLM_MODEL
+    API_KEY = getpass("API_KEY: ").strip()
+else:
+    BASE_URL = DEFAULT_BASE_URL
+    LLM_MODEL = DEFAULT_LLM_MODEL
+    API_KEY = ""
 
-print(f"Checkpoint={SPANCALL_CHECKPOINT} | attn={ATTN_IMPLEMENTATION} | dtype={TORCH_DTYPE} | backend={BACKEND} | model={LLM_MODEL or 'deterministic'}")
+# Pull SpanCall model from Hugging Face Hub if not already a local directory.
+if Path(SPANCALL_CHECKPOINT).is_dir():
+    MODEL_PATH = str(Path(SPANCALL_CHECKPOINT).resolve())
+else:
+    local_dir = PROJECT_ROOT / "checkpoints" / SPANCALL_CHECKPOINT.replace("/", "__")
+    print(f"Downloading {SPANCALL_CHECKPOINT} from Hugging Face to {local_dir}...")
+    MODEL_PATH = snapshot_download(
+        repo_id=SPANCALL_CHECKPOINT,
+        local_dir=str(local_dir),
+        token=HF_TOKEN or None,
+    )
+
+print(f"Model={MODEL_PATH} | attn={ATTN_IMPLEMENTATION} | dtype={TORCH_DTYPE} | backend={BACKEND} | model={LLM_MODEL or 'deterministic'}")
 """
     ),
     _md("## 3. Attention Kernel Micro-Benchmark (`sdpa` vs `flash_attention_2`)"),
@@ -149,8 +186,9 @@ for kernel in kernels_to_test:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
     res_obj = load_resolver(
-        SPANCALL_CHECKPOINT,
+        MODEL_PATH,
         device=device,
+        token=HF_TOKEN or None,
         attn_implementation=kernel,
         torch_dtype=TORCH_DTYPE,
     )
@@ -206,8 +244,9 @@ from spancall.agent.tools.tau_retail import build_simple_tau_retail_suite
 from spancall.hub import load_resolver
 
 resolver = load_resolver(
-    SPANCALL_CHECKPOINT,
+    MODEL_PATH,
     device=device,
+    token=HF_TOKEN or None,
     attn_implementation=ATTN_IMPLEMENTATION,
     torch_dtype=TORCH_DTYPE,
 )
@@ -235,6 +274,7 @@ summaries, traces_by_mode = run_simple_tau_retail(
     modes=MODES,
     tasks=tasks,
     skip_risk_tiers=("high",) if SKIP_HIGH_RISK else (),
+    virtual_routing_tools=VIRTUAL_ROUTING_TOOLS,
     max_turns=MAX_TURNS,
 )
 

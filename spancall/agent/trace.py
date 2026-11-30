@@ -17,6 +17,8 @@ class RoutingDecision(str, Enum):
     # produced this call" must not lump the two together.
     HYBRID_FILL = "hybrid_fill"
     SHADOW_COMPARISON = "shadow_comparison"
+    SPANCALL_REPLY_ROUTE = "spancall_reply_route"
+    SPANCALL_DELEGATE_ROUTE = "spancall_delegate_route"
 
 
 @dataclass
