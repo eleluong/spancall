@@ -119,6 +119,7 @@ MAX_CANDS           = 1024
 # --- Data & Training Knobs ---
 DATA_SOURCES        = ["hermes_agent_traces", "hermes", "xlam"]
 DATA_FRACTION       = 0.2       # Fraction of each source's train split to tensorize & train on (1.0 = full)
+NUM_WORKERS         = max(1, min(12, os.cpu_count() or 4))  # Parallel workers for prepare_data & tensorization
 # Set TRACE_LIMIT (e.g. 500) for a fast end-to-end smoke run; None = full dataset.
 TRACE_LIMIT         = None
 NUM_EPOCHS          = 3
@@ -200,6 +201,7 @@ cmd = [
     "--sources", *DATA_SOURCES,
     "--output_dir", DATA_DIR,
     "--seed", str(SEED),
+    "--workers", str(NUM_WORKERS),
 ]
 print("Running:", " ".join(cmd))
 subprocess.check_call(cmd)
@@ -221,6 +223,8 @@ if report_path.is_file():
     _md("## 3. Long-Context Tensorization (`tensorize_sample_lean` @ `MAX_SEQ_LEN`)"),
     _code(
         """from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+import multiprocessing
 import random
 from pathlib import Path
 from tqdm.auto import tqdm
@@ -277,42 +281,67 @@ def _serialize_row(row):
     return {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in row.items()}
 
 
+def _tensorize_one(task):
+    i, line, is_train = task
+    sample = UnifiedSample.from_dict(json.loads(line))
+    if sample.n_calls > 1:
+        return None, 0, "multi_call"
+    row = tensorize_sample_lean(
+        sample,
+        tokenizer=tok,
+        mask_builder=mask_builder,
+        max_seq_len=MAX_SEQ_LEN,
+        max_cands=MAX_CANDS,
+        tool_pool=pool,
+        pack_tools=PACK_TOOLS,
+        k_recent=64,
+        context_budget_tokens=CONTEXT_BUDGET_TOK,
+        jitter=is_train,
+        jitter_seed=(SEED + i) if is_train else SEED,
+        jitter_min_tools=3,
+        include_abstain=True,
+    )
+    if row is None:
+        return None, 0, "tensorize_none"
+    if is_train and not has_positive_targets(row) and not bool(row.get("is_abstain", 0)):
+        return None, 0, "no_positive_targets"
+    inp = row.get("input_ids")
+    n_tok = int(inp.numel()) if hasattr(inp, "numel") else len(inp or [])
+    return json.dumps(_serialize_row(row), ensure_ascii=False), n_tok, None
+
+
 def _tensorize_split(split_name: str, lines, is_train: bool):
     out_path = tensor_root / f"{split_name}.jsonl"
     kept = 0
     drops = Counter()
     seq_lens = []
+    tasks = [(i, line, is_train) for i, line in enumerate(lines)]
+    use_fork = NUM_WORKERS > 1 and len(tasks) >= 128 and "fork" in multiprocessing.get_all_start_methods()
     with out_path.open("w", encoding="utf-8") as fh:
-        for i, line in enumerate(tqdm(lines, desc=f"tensorize:{split_name}", unit="row")):
-            sample = UnifiedSample.from_dict(json.loads(line))
-            if sample.n_calls > 1:
-                drops["multi_call"] += 1
-                continue
-            row = tensorize_sample_lean(
-                sample,
-                tokenizer=tok,
-                mask_builder=mask_builder,
-                max_seq_len=MAX_SEQ_LEN,
-                max_cands=MAX_CANDS,
-                tool_pool=pool,
-                pack_tools=PACK_TOOLS,
-                k_recent=64,
-                context_budget_tokens=CONTEXT_BUDGET_TOK,
-                jitter=is_train,
-                jitter_seed=(SEED + i) if is_train else SEED,
-                jitter_min_tools=3,
-                include_abstain=True,
-            )
-            if row is None:
-                drops["tensorize_none"] += 1
-                continue
-            if is_train and not has_positive_targets(row) and not bool(row.get("is_abstain", 0)):
-                drops["no_positive_targets"] += 1
-                continue
-            inp = row.get("input_ids")
-            seq_lens.append(int(inp.numel()) if hasattr(inp, "numel") else len(inp or []))
-            fh.write(json.dumps(_serialize_row(row), ensure_ascii=False) + "\\n")
-            kept += 1
+        if use_fork:
+            ctx = multiprocessing.get_context("fork")
+            with ProcessPoolExecutor(max_workers=NUM_WORKERS, mp_context=ctx) as ex:
+                for out_line, n_tok, drop_reason in tqdm(
+                    ex.map(_tensorize_one, tasks, chunksize=64),
+                    total=len(tasks),
+                    desc=f"tensorize:{split_name} ({NUM_WORKERS}w)",
+                    unit="row",
+                ):
+                    if drop_reason is not None:
+                        drops[drop_reason] += 1
+                        continue
+                    seq_lens.append(n_tok)
+                    fh.write(out_line + "\\n")
+                    kept += 1
+        else:
+            for t in tqdm(tasks, desc=f"tensorize:{split_name}", unit="row"):
+                out_line, n_tok, drop_reason = _tensorize_one(t)
+                if drop_reason is not None:
+                    drops[drop_reason] += 1
+                    continue
+                seq_lens.append(n_tok)
+                fh.write(out_line + "\\n")
+                kept += 1
     seq_lens.sort()
     p50 = seq_lens[len(seq_lens) // 2] if seq_lens else 0
     p95 = seq_lens[int(len(seq_lens) * 0.95)] if seq_lens else 0

@@ -25,12 +25,13 @@ Example::
 """
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import json
 import os
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 # Allow running from the repo root without installing the package.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -61,7 +62,52 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip_augment", action="store_true", help="Disable augmentation (natural-only pipeline)")
     parser.add_argument("--skip_mix", action="store_true", help="Disable the 55/20/10/15 stratified train mix")
     parser.add_argument("--seed", type=int, default=None, help="Override the pipeline seed (default: config data.schema_split.seed)")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=max(1, min(8, os.cpu_count() or 2)),
+        help="Parallel worker processes for reverse-alignment and augmentation (1 = sequential)",
+    )
     return parser.parse_args()
+
+
+_WORKER_ALIGNER: Any = None
+
+
+def _init_align_worker() -> None:
+    global _WORKER_ALIGNER
+    _WORKER_ALIGNER = ReverseAligner(
+        fuzzy_matching=False,
+        max_date_drift_days=14,
+        align_json_mode_keys=True,
+    )
+
+
+def _align_chunk(chunk: List[UnifiedSample]) -> List[UnifiedSample]:
+    return [_WORKER_ALIGNER.align(s) for s in chunk]
+
+
+def _augment_chunk(task: Tuple[int, int, List[UnifiedSample]]) -> Tuple[List[UnifiedSample], Dict[str, int]]:
+    chunk_idx, base_seed, chunk = task
+    augmenter = DataAugmenter(
+        enable_shuffling=True,
+        enable_paraphrase=True,
+        enable_swaps=True,
+        enable_distractors=True,
+        enable_adversarial_markers=True,
+        seed=base_seed + chunk_idx * 1009,
+    )
+    out: List[UnifiedSample] = []
+    counts: Counter = Counter()
+    for s in chunk:
+        variants = augmenter.augment(s)
+        counts.update(v.metadata.get("aug_type") for v in variants)
+        out.extend(variants)
+    return out, dict(counts)
+
+
+def _chunks(items: List[Any], size: int) -> List[List[Any]]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
 
 
 def _load_sources_from_yaml(config_path: str) -> List[Dict[str, object]]:
@@ -229,12 +275,21 @@ def _process_source(
     mix_kwargs = _stratum_mix_from_yaml(cfg_yaml)
 
     # ---- 1. reverse alignment ---------------------------------------------
-    aligner = ReverseAligner(
-        fuzzy_matching=False,
-        max_date_drift_days=14,
-        align_json_mode_keys=True,
-    )
-    aligned: List[UnifiedSample] = [aligner.align(s) for s in samples]
+    workers = max(1, int(getattr(args, "workers", 1) or 1))
+    if workers > 1 and len(samples) >= 256:
+        chunk_size = max(64, min(512, len(samples) // (workers * 4) or 64))
+        sample_chunks = _chunks(samples, chunk_size)
+        aligned = []
+        with ProcessPoolExecutor(max_workers=workers, initializer=_init_align_worker) as ex:
+            for part in ex.map(_align_chunk, sample_chunks):
+                aligned.extend(part)
+    else:
+        aligner = ReverseAligner(
+            fuzzy_matching=False,
+            max_date_drift_days=14,
+            align_json_mode_keys=True,
+        )
+        aligned = [aligner.align(s) for s in samples]
     align_stats: Dict[str, Any] = {
         "total": len(aligned),
         "stratum_f": sum(1 for s in aligned if s.stratum == Stratum.F),
@@ -291,20 +346,30 @@ def _process_source(
         augmented = aligned
         print(f"[SpanCall Data] [{source_name}] Augmentation skipped (--skip_augment)")
     else:
-        augmenter = DataAugmenter(
-            enable_shuffling=True,
-            enable_paraphrase=True,
-            enable_swaps=True,
-            enable_distractors=True,
-            enable_adversarial_markers=True,
-            seed=seed,
-        )
         augmented = list(aligned)
         aug_by_type: Counter = Counter()
-        for s in aligned:
-            variants = augmenter.augment(s)
-            aug_by_type.update(v.metadata.get("aug_type") for v in variants)
-            augmented.extend(variants)
+        if workers > 1 and len(aligned) >= 256:
+            chunk_size = max(64, min(512, len(aligned) // (workers * 4) or 64))
+            aug_tasks = [
+                (idx, seed, ch) for idx, ch in enumerate(_chunks(aligned, chunk_size))
+            ]
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                for variants, counts in ex.map(_augment_chunk, aug_tasks):
+                    aug_by_type.update(counts)
+                    augmented.extend(variants)
+        else:
+            augmenter = DataAugmenter(
+                enable_shuffling=True,
+                enable_paraphrase=True,
+                enable_swaps=True,
+                enable_distractors=True,
+                enable_adversarial_markers=True,
+                seed=seed,
+            )
+            for s in aligned:
+                variants = augmenter.augment(s)
+                aug_by_type.update(v.metadata.get("aug_type") for v in variants)
+                augmented.extend(variants)
         aug_stats["total_augmented"] = len(augmented) - len(aligned)
         aug_stats["by_type"] = dict(aug_by_type)
         print(
