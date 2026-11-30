@@ -346,12 +346,32 @@ def select_recent_context(
     candidate_rows = [valid_rows[i] for i in keep_indices]
 
     truncated = False
-    while candidate_rows:
-        n_tok = estimate_tokens(candidate_rows, tokenizer)
-        if n_tok <= context_budget_tokens:
-            break
-        candidate_rows.pop(0)
-        truncated = True
+    if candidate_rows:
+        # Fast O(N) token budgeting: avoid O(N^2) re-tokenization when popping rows.
+        total_chars = sum(len(r.get("key", "")) + len(r.get("value", "")) + 2 for r in candidate_rows)
+        if tokenizer is None or (total_chars // 2) <= context_budget_tokens:
+            # Conservative char bound guarantees it fits (or fallback estimator when tokenizer=None).
+            while candidate_rows and estimate_tokens(candidate_rows, tokenizer) > context_budget_tokens:
+                candidate_rows.pop(0)
+                truncated = True
+        else:
+            n_tok = estimate_tokens(candidate_rows, tokenizer)
+            if n_tok > context_budget_tokens:
+                row_toks = [
+                    estimate_tokens(f"{r.get('key', '')} {r.get('value', '')}", tokenizer)
+                    for r in candidate_rows
+                ]
+                running = sum(row_toks)
+                start_idx = 0
+                while start_idx < len(candidate_rows) and running > context_budget_tokens:
+                    running -= row_toks[start_idx]
+                    start_idx += 1
+                    truncated = True
+                candidate_rows = candidate_rows[start_idx:]
+                # Exact final guard against boundary tokenization drift
+                while candidate_rows and estimate_tokens(candidate_rows, tokenizer) > context_budget_tokens:
+                    candidate_rows.pop(0)
+                    truncated = True
 
     final_tokens = estimate_tokens(candidate_rows, tokenizer) if candidate_rows else 0
     features = {

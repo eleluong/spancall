@@ -65,7 +65,7 @@ model:
   head_dim: 256
   # Start at 16,384 (raise to 32,768 on A100-80GB / H100 after probe_backbone.py check)
   max_seq_len: 16384
-  max_span_width: 24
+  max_span_width: 16
   dropout: 0.1
   attn_implementation: "auto"
   torch_dtype: "bf16"

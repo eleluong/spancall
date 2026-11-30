@@ -48,13 +48,14 @@ CELLS: List[Dict[str, Any]] = [
 End-to-end training & verification notebook for **SpanCall v4**:
 1. **Backbone Compatibility & 1K–32K Scaling Probe:** Verifies `dmis-lab/UltraBERT-380M` (`trust_remote_code=True`, fast tokenizer offsets, marker resizing, backward gradient flow, latency & VRAM up to 32K).
 2. **Complex Multi-Turn Data Preparation:** Ingests and unrolls `lambda/hermes-agent-reasoning-traces` (`kimi` + `glm-5.1`, stripping `<think>` blocks, flattening `tool_output` rows, and emitting `post_tool_stop` abstention turns) alongside `hermes` and `xlam`.
-3. **Long-Context Tensorization:** Packs up to 8 candidate tools + up to 12K tokens of `<|ctx_recent|>` with live progress and token-length percentiles.
+3. **Long-Context Tensorization:** Packs 3–12 candidate tools + up to 12K tokens of `<|ctx_recent|>` with live progress and token-length percentiles.
 4. **Training (`LeanTrainer`):** Trains `UltraBERT-380M` in `bf16` with macro-averaged dev early stopping across separated corpora (`dev_hermes_agent`, `dev_hermes`, `dev_xlam`).
 5. **Agentic Verification & Hub Export:** Persists `resolve_config.json` (with `trust_remote_code: true`), runs an immediate 16-task τ-bench `prefetch_router` sanity check, and optionally pushes to Hugging Face Hub."""
     ),
     _md("## 0. Pull Code, Install Dependencies & Configure Run"),
     _code(
         """import os
+os.environ["TOKENIZERS_PARALLELISM"] = "false"  # Set before any transformers import to prevent fork contention
 import subprocess
 import sys
 from pathlib import Path
@@ -113,8 +114,9 @@ CONTEXT_BUDGET_TOK  = 12288
 ATTN_IMPLEMENTATION = "auto"    # "auto" | "flash_attention_2" | "sdpa" | "eager"
 TORCH_DTYPE         = "bf16"    # "bf16" | "fp16" | "fp32"
 PACK_TOOLS          = 12
-MAX_SPAN_WIDTH      = 24
+MAX_SPAN_WIDTH      = 16
 MAX_CANDS           = 1024
+MAX_DEV_ROWS        = 2000      # Per-source cap on dev rows to keep tensorization & eval fast
 
 # --- Data & Training Knobs ---
 DATA_SOURCES        = ["hermes_agent_traces", "hermes", "xlam"]
@@ -131,8 +133,8 @@ SEED                = 42
 
 # --- Output & Optional HF Hub Push ---
 EXPERIMENT_NAME     = "spancall_v4_ultrabert_32k"
-DATA_DIR            = str(PROJECT_ROOT / "data" / "processed_v4")
-TENSOR_DIR          = str(PROJECT_ROOT / "data" / "tensorized_v4")
+DATA_DIR            = str(PROJECT_ROOT / "data" / f"processed_v4_f{int(round(DATA_FRACTION * 100))}")
+TENSOR_DIR          = str(PROJECT_ROOT / "data" / f"tensorized_v4_ultrabert_f{int(round(DATA_FRACTION * 100))}")
 RESULTS_DIR         = str(PROJECT_ROOT / "results" / "v4_ultrabert")
 HF_REPO_ID          = "convoicon/spancall-lean-v4-ultrabert"
 HF_PUSH_PRIVATE     = True
@@ -163,6 +165,10 @@ probe_report = probe_backbone(
     check_backward=True,
 )
 display(Markdown("### Backbone Probe Report\\n" + _format_report(probe_report)))
+import gc
+gc.collect()
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
 
 ok_lens = [r["seq_len"] for r in probe_report["benchmarks"] if r.get("status") == "ok"]
 if ok_lens and MAX_SEQ_LEN not in ok_lens:
@@ -228,10 +234,11 @@ if report_path.is_file():
     ),
     _md("## 3. Long-Context Tensorization (`tensorize_sample_lean` @ `MAX_SEQ_LEN`)"),
     _code(
-        """from collections import Counter
+        """os.environ["TOKENIZERS_PARALLELISM"] = "false"  # Prevent Rust Rayon thread contention across forked workers
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 import multiprocessing
-import random
+import time
 from pathlib import Path
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
@@ -270,6 +277,8 @@ for src in DATA_SOURCES:
     print(f"Source {src:<20}: train_rows={len(tr_l):6d} | dev_rows={len(dv_l):5d}")
     train_lines.extend(tr_l)
     if dv_l:
+        if MAX_DEV_ROWS and len(dv_l) > MAX_DEV_ROWS:
+            dv_l = dv_l[:MAX_DEV_ROWS]
         dev_by_source[f"dev_{src}"] = dv_l
     for raw in tr_l[:2000]:
         pool_tools.extend(UnifiedSample.from_dict(json.loads(raw)).tools)
@@ -311,43 +320,62 @@ def _tensorize_one(task):
     return json.dumps(_serialize_row(row), ensure_ascii=False), n_tok, None
 
 
+def _tensorize_chunk(chunk_task):
+    start_idx, chunk_lines, is_train = chunk_task
+    out_lines = []
+    lens = []
+    drops = {}
+    for offset, line in enumerate(chunk_lines):
+        out_line, n_tok, drop_reason = _tensorize_one((start_idx + offset, line, is_train))
+        if drop_reason is not None:
+            drops[drop_reason] = drops.get(drop_reason, 0) + 1
+            continue
+        out_lines.append(out_line)
+        lens.append(n_tok)
+    return out_lines, lens, drops
+
+
 def _tensorize_split(split_name: str, lines, is_train: bool):
+    t0 = time.perf_counter()
     out_path = tensor_root / f"{split_name}.jsonl"
     kept = 0
     drops = Counter()
     seq_lens = []
-    tasks = [(i, line, is_train) for i, line in enumerate(lines)]
-    use_fork = NUM_WORKERS > 1 and len(tasks) >= 128 and "fork" in multiprocessing.get_all_start_methods()
+    chunk_size = 128
+    chunks = [
+        (i, lines[i : i + chunk_size], is_train)
+        for i in range(0, len(lines), chunk_size)
+    ]
+    use_fork = NUM_WORKERS > 1 and len(lines) >= 128 and "fork" in multiprocessing.get_all_start_methods()
     with out_path.open("w", encoding="utf-8") as fh:
         if use_fork:
             ctx = multiprocessing.get_context("fork")
             with ProcessPoolExecutor(max_workers=NUM_WORKERS, mp_context=ctx) as ex:
-                for out_line, n_tok, drop_reason in tqdm(
-                    ex.map(_tensorize_one, tasks, chunksize=64),
-                    total=len(tasks),
+                for out_lines, lens, c_drops in tqdm(
+                    ex.map(_tensorize_chunk, chunks),
+                    total=len(chunks),
                     desc=f"tensorize:{split_name} ({NUM_WORKERS}w)",
-                    unit="row",
+                    unit="chunk",
                 ):
-                    if drop_reason is not None:
-                        drops[drop_reason] += 1
-                        continue
-                    seq_lens.append(n_tok)
-                    fh.write(out_line + "\\n")
-                    kept += 1
+                    drops.update(c_drops)
+                    seq_lens.extend(lens)
+                    if out_lines:
+                        fh.write("\\n".join(out_lines) + "\\n")
+                        kept += len(out_lines)
         else:
-            for t in tqdm(tasks, desc=f"tensorize:{split_name}", unit="row"):
-                out_line, n_tok, drop_reason = _tensorize_one(t)
-                if drop_reason is not None:
-                    drops[drop_reason] += 1
-                    continue
-                seq_lens.append(n_tok)
-                fh.write(out_line + "\\n")
-                kept += 1
+            for ch in tqdm(chunks, desc=f"tensorize:{split_name}", unit="chunk"):
+                out_lines, lens, c_drops = _tensorize_chunk(ch)
+                drops.update(c_drops)
+                seq_lens.extend(lens)
+                if out_lines:
+                    fh.write("\\n".join(out_lines) + "\\n")
+                    kept += len(out_lines)
     seq_lens.sort()
     p50 = seq_lens[len(seq_lens) // 2] if seq_lens else 0
     p95 = seq_lens[int(len(seq_lens) * 0.95)] if seq_lens else 0
     mx = seq_lens[-1] if seq_lens else 0
-    print(f"[{split_name:<22}] kept={kept:6d}/{len(lines):6d} | seq_len p50={p50} p95={p95} max={mx} | drops={dict(drops)}")
+    dt = time.perf_counter() - t0
+    print(f"[{split_name:<22}] kept={kept:6d}/{len(lines):6d} ({dt:.1f}s) | seq_len p50={p50} p95={p95} max={mx} | drops={dict(drops)}", flush=True)
     return kept
 
 
@@ -367,7 +395,7 @@ v4_cfg["experiment"]["name"] = EXPERIMENT_NAME
 v4_cfg["experiment"]["seed"] = SEED
 v4_cfg["experiment"]["output_dir"] = RESULTS_DIR
 v4_cfg["experiment"]["data_dir"] = TENSOR_DIR
-# Section 3 already subsampled train_lines by DATA_FRACTION; keep trainer fraction=1.0 to avoid double-subsampling.
+# Section 2 (prepare_data --fraction) already subsampled by DATA_FRACTION; keep trainer fraction=1.0 to avoid double-subsampling.
 v4_cfg["data"]["fraction"] = 1.0
 
 v4_cfg["optimization"]["num_epochs"] = NUM_EPOCHS

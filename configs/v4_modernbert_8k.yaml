@@ -62,7 +62,7 @@ model:
   trust_remote_code: false
   head_dim: 256
   max_seq_len: 8192
-  max_span_width: 24
+  max_span_width: 16
   dropout: 0.1
   attn_implementation: "auto"
   torch_dtype: "bf16"
