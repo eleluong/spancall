@@ -497,13 +497,18 @@ class LeanResolver(BaseResolver):
         from spancall.train.config import TrainingConfig
 
         cfg = TrainingConfig.from_yaml(config_path)
-        tokenizer = AutoTokenizer.from_pretrained(cfg.model.backbone_name, use_fast=True)
+        tokenizer = AutoTokenizer.from_pretrained(
+            cfg.model.backbone_name,
+            use_fast=True,
+            trust_remote_code=cfg.model.trust_remote_code,
+        )
         encoder = SpanCallTransformerEncoder(
             model_name_or_path=cfg.model.backbone_name,
             hidden_dropout_prob=cfg.model.dropout,
             tokenizer=tokenizer,
             attn_implementation=cfg.model.attn_implementation,
             torch_dtype=cfg.model.torch_dtype,
+            trust_remote_code=cfg.model.trust_remote_code,
         )
         encoder.add_marker_tokens(list(SPECIAL_MARKER_TOKENS))
         model = LeanSpanCallModel(

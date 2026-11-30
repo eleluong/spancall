@@ -43,7 +43,14 @@ from spancall.data.augment import DataAugmenter
 from spancall.data.mix import DatasetMixer
 from spancall.data.partition import gt_tool_key, schema_key, write_splits_jsonl
 from spancall.data.schema import Split, Stratum, UnifiedSample
-from spancall.data.sources import HERMES_CONFIGS, HermesLoader, XLAMLoader
+from spancall.data.sources import (
+    HERMES_AGENT_TRACES_CONFIGS,
+    HERMES_AGENT_TRACES_HUB_ID,
+    HERMES_CONFIGS,
+    HermesAgentTracesLoader,
+    HermesLoader,
+    XLAMLoader,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -118,6 +125,43 @@ def ingest_xlam(source_cfg: Dict[str, object]) -> List[UnifiedSample]:
         f"dropped_multi_call={loader.stats['dropped_multi_call']} total_dropped={dropped}"
     )
     return samples
+
+
+def ingest_hermes_agent_traces(source_cfg: Dict[str, object]) -> List[UnifiedSample]:
+    """Ingest lambda/hermes-agent-reasoning-traces (kimi / glm-5.1) into UnifiedSample records."""
+    hub_id = str(source_cfg.get("hub_id") or HERMES_AGENT_TRACES_HUB_ID)
+    local_path = source_cfg.get("local_path") or source_cfg.get("path")
+    limit = source_cfg.get("limit")
+    configs = source_cfg.get("configs") or HERMES_AGENT_TRACES_CONFIGS
+    if isinstance(configs, str):
+        configs = [configs]
+    single_call_only = bool(source_cfg.get("single_call_only", True))
+    unroll_turns = bool(source_cfg.get("unroll_turns", True))
+    include_stop_turns = bool(source_cfg.get("include_stop_turns", True))
+    max_rows_per_tool_output = int(source_cfg.get("max_rows_per_tool_output", 24))
+
+    out: List[UnifiedSample] = []
+    for cfg_name in configs:
+        loader = HermesAgentTracesLoader(
+            data_path_or_hub_id=hub_id,
+            config_name=str(cfg_name),
+            local_path=str(local_path) if local_path else None,
+            limit=int(limit) if limit else None,
+            single_call_only=single_call_only,
+            unroll_turns=unroll_turns,
+            include_stop_turns=include_stop_turns,
+            max_rows_per_tool_output=max_rows_per_tool_output,
+        )
+        samples = list(loader.load())
+        out.extend(samples)
+        print(
+            f"[SpanCall Data] hermes_agent_traces/{cfg_name}: seen={loader.stats['rows_seen']} "
+            f"yielded={loader.stats['samples_yielded']} "
+            f"tool_calls={loader.stats['tool_call_samples']} "
+            f"stop_turns={loader.stats['stop_turn_samples']} "
+            f"dropped_multi_call={loader.stats['dropped_multi_call']}"
+        )
+    return out
 
 
 def _stratum_mix_from_yaml(cfg_yaml: Dict[str, Any]) -> Dict[str, float]:
@@ -323,6 +367,7 @@ def main() -> None:
     ingestors = {
         "hermes": (ingest_hermes, "schema"),
         "xlam": (ingest_xlam, "gt_tool"),
+        "hermes_agent_traces": (ingest_hermes_agent_traces, "schema"),
     }
 
     reports: Dict[str, Any] = {}

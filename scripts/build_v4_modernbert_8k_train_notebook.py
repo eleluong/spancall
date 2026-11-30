@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""Build ``notebooks/spancall_v4_modernbert_8k_train.ipynb``.
+
+Apples-to-apples 8K training notebook on ``answerdotai/ModernBERT-large``
+matching ``notebooks/spancall_v4_ultrabert_32k_train.ipynb`` (same multi-turn
+data mix ``lambda/hermes-agent-reasoning-traces`` + ``hermes`` + ``xlam``,
+same seed, same evaluation).
+
+Usage::
+
+    python scripts/build_v4_modernbert_8k_train_notebook.py
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+
+def _md(text: str) -> Dict[str, Any]:
+    return {
+        "cell_type": "markdown",
+        "metadata": {},
+        "source": [line + "\n" for line in text.rstrip("\n").splitlines()],
+    }
+
+
+def _code(text: str) -> Dict[str, Any]:
+    return {
+        "cell_type": "code",
+        "execution_count": None,
+        "metadata": {},
+        "outputs": [],
+        "source": [line + "\n" for line in text.rstrip("\n").splitlines()],
+    }
+
+
+CELLS: List[Dict[str, Any]] = [
+    _md(
+        """# SpanCall **v4** — 8K Long-Context Training on `answerdotai/ModernBERT-large`
+
+Apples-to-apples comparison notebook against `spancall_v4_ultrabert_32k_train.ipynb`:
+1. **Backbone Compatibility & 1K–8K Scaling Probe:** Verifies `answerdotai/ModernBERT-large` (395M, native 8,192 window, `sdpa` / `flash_attention_2`, `bf16`) latency, VRAM, and gradient flow across `1024, 2048, 4096, 8192`.
+2. **Identical Multi-Turn Data Mix (`seed=42`):** Ingests and unrolls `lambda/hermes-agent-reasoning-traces` (`kimi` + `glm-5.1`) + `hermes` + `xlam` into `data/processed_v4` (reused if already built).
+3. **8K Tensorization:** Packs up to 8 candidate tools + up to 6,144 tokens of `<|ctx_recent|>` with `include_abstain=True` and reports `p50 / p95 / max` sequence lengths and truncation counts.
+4. **Training (`LeanTrainer`):** Trains `ModernBERT-large` @ 8K in `bf16` with macro-averaged dev early stopping (`dev_hermes_agent_traces`, `dev_hermes`, `dev_xlam`).
+5. **Agentic Verification & Hub Export:** Persists `resolve_config.json`, runs the 16-task extended τ-bench suite (`llm_only`, `router_schema`, `prefetch_router`, `shadow`), and optionally pushes to `convoicon/spancall-lean-v4-modernbert-8k`."""
+    ),
+    _md("## 0. Pull Code, Install Dependencies & Configure Run"),
+    _code(
+        """import os
+import subprocess
+import sys
+from pathlib import Path
+
+GIT_REPO_URL = "https://github.com/eleluong/spancall.git"
+GIT_BRANCH   = "main"
+
+# Set True on Ampere+ CUDA (A100/L4/H100) for FlashAttention-2 unpadding.
+INSTALL_FLASH_ATTN = False
+
+cwd = Path.cwd().resolve()
+if (cwd / "spancall" / "__init__.py").is_file():
+    PROJECT_ROOT = cwd
+elif (cwd.parent / "spancall" / "__init__.py").is_file():
+    PROJECT_ROOT = cwd.parent
+elif (cwd / "spancall" / "spancall" / "__init__.py").is_file():
+    PROJECT_ROOT = cwd / "spancall"
+else:
+    print(f"Cloning repository from {GIT_REPO_URL} (branch={GIT_BRANCH})...")
+    subprocess.check_call(["git", "clone", "--branch", GIT_BRANCH, GIT_REPO_URL])
+    PROJECT_ROOT = cwd / "spancall"
+
+os.chdir(PROJECT_ROOT)
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+if (PROJECT_ROOT / ".git").is_dir():
+    res = subprocess.run(["git", "pull", "origin", GIT_BRANCH], check=False)
+    if res.returncode != 0:
+        print("git pull note: continuing with local files")
+
+print(f"SpanCall project root: {PROJECT_ROOT}")
+subprocess.check_call([
+    sys.executable, "-m", "pip", "install", "-q", "-e", ".[model,data,agent]",
+    "transformers>=5.20", "datasets", "huggingface_hub", "tqdm", "openai",
+])
+if INSTALL_FLASH_ATTN:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "flash-attn", "--no-build-isolation"])
+
+import torch
+import transformers
+print("Device:", "cuda" if torch.cuda.is_available() else "cpu")
+if torch.cuda.is_available():
+    print("GPU:", torch.cuda.get_device_name(0), "VRAM:", round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 1), "GB")
+print("torch:", torch.__version__, "| transformers:", transformers.__version__)
+"""
+    ),
+    _code(
+        """from getpass import getpass
+
+# --- Backbone & 8K Context Config ---
+BACKBONE             = "answerdotai/ModernBERT-large"
+TRUST_REMOTE_CODE    = False
+MAX_SEQ_LEN          = 8192      # Native ModernBERT-large window
+CONTEXT_BUDGET_TOK   = 6144
+ATTN_IMPLEMENTATION  = "auto"    # "auto" | "flash_attention_2" | "sdpa" | "eager"
+TORCH_DTYPE          = "bf16"    # "bf16" | "fp16" | "fp32"
+PACK_TOOLS           = 12
+MAX_SPAN_WIDTH       = 24
+MAX_CANDS            = 1024
+
+# --- Data & Training Knobs (matched to UltraBERT-380M v4 notebook) ---
+DATA_SOURCES         = ["hermes_agent_traces", "hermes", "xlam"]
+# Set TRACE_LIMIT (e.g. 500) for a fast end-to-end smoke run; None = full dataset.
+TRACE_LIMIT          = None
+NUM_EPOCHS           = 3
+MICRO_BATCH_SIZE     = 16
+EFFECTIVE_BATCH      = 128
+MAX_TOKENS_PER_BATCH = 8192
+GRAD_CHECKPOINTING   = False     # Set True on 16GB GPUs (T4/L4) if needed
+SEED                 = 42
+
+# --- Output & Optional HF Hub Push ---
+EXPERIMENT_NAME      = "spancall_v4_modernbert_8k"
+DATA_DIR             = str(PROJECT_ROOT / "data" / "processed_v4")
+TENSOR_DIR           = str(PROJECT_ROOT / "data" / "tensorized_v4_modernbert_8k")
+RESULTS_DIR          = str(PROJECT_ROOT / "results" / "v4_modernbert_8k")
+HF_REPO_ID           = "convoicon/spancall-lean-v4-modernbert-8k"
+HF_PUSH_PRIVATE      = True
+
+DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+HF_TOKEN = getpass("Hugging Face token [optional — Enter to skip]: ").strip()
+if HF_TOKEN:
+    os.environ["HF_TOKEN"] = HF_TOKEN
+    os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
+
+print(f"Backbone={BACKBONE} | max_seq_len={MAX_SEQ_LEN} | device={DEVICE}")
+"""
+    ),
+    _md("## 1. Backbone Compatibility & 1K–8K Scaling Probe (`ModernBERT-large`)"),
+    _code(
+        """from IPython.display import Markdown, display
+from scripts.probe_backbone import _format_report, probe_backbone
+
+PROBE_SEQ_LENS = [1024, 2048, 4096, 8192]
+probe_report = probe_backbone(
+    BACKBONE,
+    trust_remote_code=TRUST_REMOTE_CODE,
+    attn_implementation=ATTN_IMPLEMENTATION,
+    torch_dtype=TORCH_DTYPE,
+    device=DEVICE,
+    seq_lens=PROBE_SEQ_LENS,
+    iters=3,
+    check_backward=True,
+)
+display(Markdown("### Backbone Probe Report\\n" + _format_report(probe_report)))
+"""
+    ),
+    _md("## 2. Prepare Complex Multi-Turn Data (`lambda/hermes-agent-reasoning-traces` + `hermes` + `xlam`)"),
+    _code(
+        """import json
+import yaml
+from pathlib import Path
+
+with open("configs/v4_modernbert_8k.yaml", "r", encoding="utf-8") as fh:
+    v4_cfg = yaml.safe_load(fh)
+
+v4_cfg["model"]["backbone_name"] = BACKBONE
+v4_cfg["model"]["trust_remote_code"] = TRUST_REMOTE_CODE
+v4_cfg["model"]["max_seq_len"] = MAX_SEQ_LEN
+v4_cfg["model"]["max_span_width"] = MAX_SPAN_WIDTH
+v4_cfg["model"]["attn_implementation"] = ATTN_IMPLEMENTATION
+v4_cfg["model"]["torch_dtype"] = TORCH_DTYPE
+v4_cfg["data"]["pack_tools"] = PACK_TOOLS
+v4_cfg["data"]["recent"]["context_budget_tokens"] = CONTEXT_BUDGET_TOK
+
+if TRACE_LIMIT is not None:
+    for src in v4_cfg["data"]["sources"]:
+        src["limit"] = int(TRACE_LIMIT)
+
+COLAB_CFG_PATH = str(PROJECT_ROOT / "configs" / "colab_v4_modernbert_8k.yaml")
+with open(COLAB_CFG_PATH, "w", encoding="utf-8") as fh:
+    yaml.safe_dump(v4_cfg, fh, sort_keys=False)
+
+# Reuse data/processed_v4 if already prepared (same seed & sources), else run prepare_data.py
+FORCE_REBUILD_DATA = False
+if FORCE_REBUILD_DATA or not (Path(DATA_DIR) / "prepare_report.json").is_file():
+    cmd = [
+        sys.executable, "scripts/prepare_data.py",
+        "--config", COLAB_CFG_PATH,
+        "--sources", *DATA_SOURCES,
+        "--output_dir", DATA_DIR,
+        "--seed", str(SEED),
+    ]
+    print("Running:", " ".join(cmd))
+    subprocess.check_call(cmd)
+else:
+    print(f"Reusing existing prepared data in {DATA_DIR}")
+
+report_path = Path(DATA_DIR) / "prepare_report.json"
+if report_path.is_file():
+    rep = json.loads(report_path.read_text(encoding="utf-8"))
+    print("\\nPrepare report summary:")
+    for src_name, src_rep in (rep.get("sources") or {"single": rep}).items():
+        splits = src_rep.get("splits") or {}
+        tr_info = splits.get("train") or {}
+        dv_info = splits.get("dev") or {}
+        print(
+            f"  [{src_name}] train={tr_info.get('count', 0)} (F={tr_info.get('stratum_f', 0)}, A={tr_info.get('stratum_a', 0)}) | "
+            f"dev={dv_info.get('count', 0)}"
+        )
+"""
+    ),
+    _md("## 3. 8K Tensorization (`tensorize_sample_lean` @ `MAX_SEQ_LEN=8192`)"),
+    _code(
+        """from collections import Counter
+from pathlib import Path
+from tqdm.auto import tqdm
+from transformers import AutoTokenizer
+
+from span_template.sanitize import SPECIAL_MARKER_TOKENS
+from spancall.data.schema import UnifiedSample
+from spancall.lean.tensorize import ToolPool, has_positive_targets, tensorize_sample_lean
+from spancall.model.masks import CandidateMaskBuilder
+
+tok = AutoTokenizer.from_pretrained(BACKBONE, use_fast=True, trust_remote_code=TRUST_REMOTE_CODE)
+tok.add_special_tokens({"additional_special_tokens": list(SPECIAL_MARKER_TOKENS)})
+if hasattr(tok, "model_max_length"):
+    tok.model_max_length = MAX_SEQ_LEN
+mask_builder = CandidateMaskBuilder(max_seq_len=MAX_SEQ_LEN, max_span_width=MAX_SPAN_WIDTH)
+
+data_root = Path(DATA_DIR)
+tensor_root = Path(TENSOR_DIR)
+tensor_root.mkdir(parents=True, exist_ok=True)
+
+
+def _read_jsonl_lines(path: Path):
+    if not path.is_file():
+        return []
+    return [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+
+train_lines = []
+dev_by_source = {}
+pool_tools = []
+for src in DATA_SOURCES:
+    tr_p = data_root / f"{src}_train.jsonl"
+    dv_p = data_root / f"{src}_dev.jsonl"
+    tr_l = _read_jsonl_lines(tr_p)
+    dv_l = _read_jsonl_lines(dv_p)
+    print(f"Source {src:<20}: train_raw={len(tr_l):6d} | dev_raw={len(dv_l):5d}")
+    train_lines.extend(tr_l)
+    if dv_l:
+        dev_by_source[f"dev_{src}"] = dv_l
+    for raw in tr_l[:2000]:
+        pool_tools.extend(UnifiedSample.from_dict(json.loads(raw)).tools)
+
+pool = ToolPool(pool_tools, seed=SEED)
+print(f"Combined ToolPool size: {len(pool)} tools")
+
+
+def _serialize_row(row):
+    return {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in row.items()}
+
+
+def _tensorize_split(split_name: str, lines, is_train: bool):
+    out_path = tensor_root / f"{split_name}.jsonl"
+    kept = 0
+    drops = Counter()
+    seq_lens = []
+    with out_path.open("w", encoding="utf-8") as fh:
+        for i, line in enumerate(tqdm(lines, desc=f"tensorize:{split_name}", unit="row")):
+            sample = UnifiedSample.from_dict(json.loads(line))
+            if sample.n_calls > 1:
+                drops["multi_call"] += 1
+                continue
+            row = tensorize_sample_lean(
+                sample,
+                tokenizer=tok,
+                mask_builder=mask_builder,
+                max_seq_len=MAX_SEQ_LEN,
+                max_cands=MAX_CANDS,
+                tool_pool=pool,
+                pack_tools=PACK_TOOLS,
+                k_recent=64,
+                context_budget_tokens=CONTEXT_BUDGET_TOK,
+                jitter=is_train,
+                jitter_seed=(SEED + i) if is_train else SEED,
+                jitter_min_tools=3,
+                include_abstain=True,
+            )
+            if row is None:
+                drops["tensorize_none"] += 1
+                continue
+            if is_train and not has_positive_targets(row) and not bool(row.get("is_abstain", 0)):
+                drops["no_positive_targets"] += 1
+                continue
+            inp = row.get("input_ids")
+            seq_lens.append(int(inp.numel()) if hasattr(inp, "numel") else len(inp or []))
+            fh.write(json.dumps(_serialize_row(row), ensure_ascii=False) + "\\n")
+            kept += 1
+    seq_lens.sort()
+    p50 = seq_lens[len(seq_lens) // 2] if seq_lens else 0
+    p95 = seq_lens[int(len(seq_lens) * 0.95)] if seq_lens else 0
+    mx = seq_lens[-1] if seq_lens else 0
+    print(f"[{split_name:<22}] kept={kept:6d}/{len(lines):6d} | seq_len p50={p50} p95={p95} max={mx} | drops={dict(drops)}")
+    return kept
+
+
+N_TRAIN = _tensorize_split("t2", train_lines, is_train=True)
+EVAL_SPLITS = []
+for dv_name, dv_lines in dev_by_source.items():
+    if _tensorize_split(dv_name, dv_lines, is_train=False) > 0:
+        EVAL_SPLITS.append(dv_name)
+print("Ready eval splits:", EVAL_SPLITS)
+"""
+    ),
+    _md("## 4. Train SpanCall v4 (`LeanTrainer` @ 8K `ModernBERT-large`)"),
+    _code(
+        """from scripts.train_lean import main as train_lean_main
+
+v4_cfg["experiment"]["name"] = EXPERIMENT_NAME
+v4_cfg["experiment"]["seed"] = SEED
+v4_cfg["experiment"]["output_dir"] = RESULTS_DIR
+v4_cfg["experiment"]["data_dir"] = TENSOR_DIR
+
+v4_cfg["optimization"]["num_epochs"] = NUM_EPOCHS
+v4_cfg["optimization"]["batch_size"] = MICRO_BATCH_SIZE
+v4_cfg["optimization"]["effective_batch_size"] = EFFECTIVE_BATCH
+v4_cfg["optimization"]["max_tokens_per_batch"] = MAX_TOKENS_PER_BATCH
+v4_cfg["optimization"]["mixed_precision"] = TORCH_DTYPE if TORCH_DTYPE in ("bf16", "fp16") else "fp32"
+v4_cfg["optimization"]["early_stopping_agg"] = "macro_mean"
+
+v4_cfg.setdefault("training", {})
+v4_cfg["training"]["gradient_accumulation_steps"] = max(int(round(EFFECTIVE_BATCH / MICRO_BATCH_SIZE)), 1)
+v4_cfg["training"]["gradient_checkpointing"] = GRAD_CHECKPOINTING
+v4_cfg["training"]["eval_splits"] = EVAL_SPLITS or ["dev_hermes_agent_traces"]
+v4_cfg["training"]["eval_limit"] = 5000
+
+with open(COLAB_CFG_PATH, "w", encoding="utf-8") as fh:
+    yaml.safe_dump(v4_cfg, fh, sort_keys=False)
+
+train_lean_main([
+    "--config", COLAB_CFG_PATH,
+    "--experiment_name", EXPERIMENT_NAME,
+    "--output_dir", RESULTS_DIR,
+    "--data_dir", TENSOR_DIR,
+    "--stages", "T2",
+    "--device", DEVICE,
+    "--seed", str(SEED),
+])
+"""
+    ),
+    _md("## 5. Inspect Training Curve, Save `resolve_config.json` & Verify on 16-Task τ-bench"),
+    _code(
+        """import glob
+from scripts.eval_tau_bench import (
+    DeterministicTauRetailBackend,
+    _format_markdown_table,
+    run_simple_tau_retail,
+)
+from spancall.agent.tools.tau_retail import build_extended_tau_retail_suite
+from spancall.hub import load_resolver
+
+exp_root = os.path.join(RESULTS_DIR, f"{EXPERIMENT_NAME}_seed{SEED}")
+log_path = os.path.join(exp_root, "train_log.jsonl")
+if os.path.exists(log_path):
+    with open(log_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            if r.get("event") in ("epoch_eval", "epoch_eval_macro"):
+                print(r)
+
+best_cp = os.path.join(exp_root, "best_checkpoint")
+if os.path.exists(os.path.join(best_cp, "model.pt")):
+    CHECKPOINT_DIR = best_cp
+else:
+    cps = sorted(glob.glob(os.path.join(exp_root, "**", "model.pt"), recursive=True))
+    CHECKPOINT_DIR = os.path.dirname(cps[-1]) if cps else None
+assert CHECKPOINT_DIR is not None, f"No model.pt found under {exp_root}"
+print("CHECKPOINT_DIR =", CHECKPOINT_DIR)
+
+_rcfg = {
+    "version": "v4",
+    "backbone_name": BACKBONE,
+    "trust_remote_code": bool(TRUST_REMOTE_CODE),
+    "head_dim": int(v4_cfg["model"]["head_dim"]),
+    "max_seq_len": int(MAX_SEQ_LEN),
+    "max_span_width": int(MAX_SPAN_WIDTH),
+    "max_cands": int(MAX_CANDS),
+    "attn_implementation": ATTN_IMPLEMENTATION,
+    "torch_dtype": TORCH_DTYPE,
+    "resolve_mode": "two_step",
+    "tool_objective": "binary" if v4_cfg["optimization"].get("use_binary_tool_head") else "ce",
+    "tool_call_threshold": float(v4_cfg["optimization"].get("tool_call_threshold", 0.5)),
+    "min_joint_margin": 0.02,
+    "collapse_guard": True,
+    "prevent_param_collapse": True,
+}
+with open(os.path.join(CHECKPOINT_DIR, "resolve_config.json"), "w", encoding="utf-8") as fh:
+    json.dump(_rcfg, fh, indent=2)
+    fh.write("\\n")
+tok.save_pretrained(CHECKPOINT_DIR)
+
+v4_resolver = load_resolver(
+    CHECKPOINT_DIR,
+    device=DEVICE,
+    attn_implementation=ATTN_IMPLEMENTATION,
+    torch_dtype=TORCH_DTYPE,
+    trust_remote_code=TRUST_REMOTE_CODE,
+)
+ext_tasks = build_extended_tau_retail_suite()
+v4_summaries, _ = run_simple_tau_retail(
+    resolver=v4_resolver,
+    backend=DeterministicTauRetailBackend(),
+    modes=["llm_only", "router_schema", "prefetch_router", "shadow"],
+    tasks=ext_tasks,
+    skip_risk_tiers=("high",),
+)
+display(Markdown("### v4 ModernBERT-8K Verification (16-Task Extended τ-bench, Offline Backend)\\n" + _format_markdown_table(v4_summaries)))
+"""
+    ),
+    _md("## 6. (Optional) Push v4 ModernBERT-8K Checkpoint to Hugging Face Hub"),
+    _code(
+        """if HF_TOKEN and HF_REPO_ID:
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=HF_TOKEN)
+    api.create_repo(repo_id=HF_REPO_ID, repo_type="model", private=HF_PUSH_PRIVATE, exist_ok=True)
+    api.upload_folder(folder_path=CHECKPOINT_DIR, repo_id=HF_REPO_ID, repo_type="model")
+    print(f"[hf] Pushed v4 ModernBERT-8K checkpoint -> https://huggingface.co/{HF_REPO_ID}")
+else:
+    print("[hf] Skipped push (set HF_TOKEN and HF_REPO_ID to upload).")
+"""
+    ),
+]
+
+
+def build_notebook(out_path: Path) -> None:
+    from scripts._notebook_guard import guard_code_cells
+
+    guard_code_cells(CELLS)
+    nb = {
+        "cells": CELLS,
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3",
+            },
+            "language_info": {
+                "name": "python",
+                "version": "3.11",
+            },
+            "colab": {
+                "gpuType": "A100",
+                "toc_visible": True,
+                "provenance": [],
+            },
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Wrote {out_path} ({len(CELLS)} cells)")
+
+
+if __name__ == "__main__":
+    build_notebook(Path("notebooks/spancall_v4_modernbert_8k_train.ipynb"))

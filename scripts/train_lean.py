@@ -92,6 +92,7 @@ def build_encoder(cfg: TrainingConfig, tokenizer: Any):
         tokenizer=tokenizer,
         attn_implementation=cfg.model.attn_implementation,
         torch_dtype=cfg.model.torch_dtype,
+        trust_remote_code=cfg.model.trust_remote_code,
         **pretrained_kw,
     )
     if tokenizer is not None:
@@ -119,7 +120,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     tokenizer = None
     if AutoTokenizer is not None:
         try:
-            tokenizer = AutoTokenizer.from_pretrained(cfg.model.backbone_name, use_fast=True)
+            tokenizer = AutoTokenizer.from_pretrained(
+                cfg.model.backbone_name,
+                use_fast=True,
+                trust_remote_code=cfg.model.trust_remote_code,
+            )
         except Exception as exc:
             print(f"[SpanCall Lean Train] tokenizer unavailable: {exc}")
             tokenizer = None

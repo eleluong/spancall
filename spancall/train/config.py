@@ -35,6 +35,8 @@ class ModelConfig:
     attn_implementation: str = "auto"
     # Optional backbone load dtype: None | "auto" | "bf16" | "fp16" | "fp32".
     torch_dtype: Optional[str] = None
+    # Required for custom HF backbones shipping remote code (e.g. dmis-lab/UltraBERT-380M).
+    trust_remote_code: bool = False
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "ModelConfig":

@@ -177,6 +177,7 @@ class SpanCallTransformerEncoder(BaseEncoder, nn.Module):
         bidirectional: bool = True,
         attn_implementation: Optional[str] = None,
         torch_dtype: Optional[Union[str, torch.dtype]] = None,
+        trust_remote_code: bool = False,
         **from_pretrained_kwargs: Any,
     ) -> None:
         # BaseEncoder is a pure ABC (no __init__); nn.Module.__init__ is next in MRO.
@@ -185,6 +186,7 @@ class SpanCallTransformerEncoder(BaseEncoder, nn.Module):
         self.hidden_dropout_prob = hidden_dropout_prob
         self.tokenizer: Any = tokenizer
         self.bidirectional = bidirectional
+        self.trust_remote_code = bool(trust_remote_code)
 
         resolved_attn = resolve_attn_implementation(attn_implementation)
         resolved_dtype = resolve_torch_dtype(torch_dtype, attn_implementation=resolved_attn)
@@ -195,6 +197,8 @@ class SpanCallTransformerEncoder(BaseEncoder, nn.Module):
             self.backbone: nn.Module = backbone
         else:
             load_kwargs = dict(from_pretrained_kwargs)
+            if self.trust_remote_code and "trust_remote_code" not in load_kwargs:
+                load_kwargs["trust_remote_code"] = True
             if resolved_attn is not None and "attn_implementation" not in load_kwargs:
                 load_kwargs["attn_implementation"] = resolved_attn
             if resolved_dtype is not None and "torch_dtype" not in load_kwargs and "dtype" not in load_kwargs:

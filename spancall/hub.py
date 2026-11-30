@@ -30,6 +30,7 @@ def load_resolver(
     token: Optional[str] = None,
     attn_implementation: Optional[str] = "auto",
     torch_dtype: Optional[str] = None,
+    trust_remote_code: Optional[bool] = None,
     **resolver_kwargs: Any,
 ) -> Any:
     """Return a ready :class:`~spancall.lean.resolver.LeanResolver` (``two_step``).
@@ -69,15 +70,23 @@ def load_resolver(
         device=device,
     )
 
+    eff_trust = bool(
+        trust_remote_code if trust_remote_code is not None else cfg.get("trust_remote_code", False)
+    )
     try:
-        tokenizer = AutoTokenizer.from_pretrained(path_or_repo, token=token)
+        tokenizer = AutoTokenizer.from_pretrained(
+            path_or_repo, token=token, trust_remote_code=eff_trust
+        )
     except Exception:  # noqa: BLE001 - checkpoint shipped without tokenizer files
-        tokenizer = AutoTokenizer.from_pretrained(backbone, use_fast=True)
+        tokenizer = AutoTokenizer.from_pretrained(
+            backbone, use_fast=True, trust_remote_code=eff_trust
+        )
     encoder = SpanCallTransformerEncoder(
         model_name_or_path=backbone,
         tokenizer=tokenizer,
         attn_implementation=eff_attn,
         torch_dtype=eff_dtype,
+        trust_remote_code=eff_trust,
     )
     encoder.add_marker_tokens(list(SPECIAL_MARKER_TOKENS))  # idempotent; syncs embedding size
     model = LeanSpanCallModel(
@@ -109,7 +118,7 @@ def load_resolver(
         "collapse_guard": bool(cfg.get("collapse_guard", True)),
         "prevent_param_collapse": bool(cfg.get("prevent_param_collapse", True)),
     }
-    for k in ("max_calls", "call_min_prob", "call_min_prob_ratio"):
+    for k in ("max_calls", "call_min_prob", "call_min_prob_ratio", "tool_objective", "tool_call_threshold"):
         if k in cfg:
             opts[k] = cfg[k]
     opts.update(resolver_kwargs)
