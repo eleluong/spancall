@@ -487,6 +487,11 @@ class LeanTrainer(BaseTrainer):
                 getattr(getattr(self.config, "optimization", None), "optimizer", "adamw") or "adamw"
             ).lower()
         if opt_name in ("adamw", "adam_w", "adam"):
+            if self.device.startswith("cuda") and torch.cuda.is_available():
+                try:
+                    return AdamW(groups, fused=True)
+                except (RuntimeError, TypeError):
+                    pass
             return AdamW(groups)
         if opt_name in ("adamw_8bit", "paged_adamw_8bit", "adamw8bit"):
             try:
