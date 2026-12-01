@@ -50,7 +50,9 @@ Apples-to-apples comparison notebook against `spancall_v4_ultrabert_32k_train.ip
 2. **Native HF Multi-Turn Data Mix (`convoicon/spancall`, config `v4`, `seed=42`):** Pulls pre-aligned `hermes_agent_traces` (`kimi` + `glm-5.1`) + `hermes` + `xlam` natively via `datasets.load_dataset` (Parquet/Arrow, no local JSONL prep), subsampling `train` to `DATA_FRACTION` (default `0.05` for ~12 GB VRAM fast runs).
 3. **8K Tensorization:** Packs 3–12 candidate tools + up to 6,144 tokens of `<|ctx_recent|>` with `include_abstain=True` and reports `p50 / p95 / max` sequence lengths and truncation counts.
 4. **Training (`LeanTrainer`):** Trains `ModernBERT-large` @ 8K in `bf16` with macro-averaged dev early stopping (`dev_hermes_agent_traces`, `dev_hermes`, `dev_xlam`).
-5. **Agentic Verification & Hub Export:** Persists `resolve_config.json`, runs the 16-task extended τ-bench suite (`llm_only`, `router_schema`, `prefetch_router`, `shadow`), and optionally pushes to `convoicon/spancall-lean-v4-modernbert-8k`."""
+5. **Agentic Verification:** Persists `resolve_config.json` and runs the 16-task extended τ-bench suite (`llm_only`, `router_schema`, `prefetch_router`, `shadow`).
+6. **Held-Out Two-Step Evaluation (HF `v4` + Frozen `v3.3`):** Evaluates `v4_resolver` on both the native HF `v4` `*_eval` splits (`hermes_agent_traces_eval`, `hermes_eval`, `xlam_eval`) and the frozen v3.3 Tier 1 & Tier 2 splits (`fair_*`, `full_*`, `ood_schema`, `ood_para`, `adversarial`) with `scripts/export_v3_3_results.py` (`audit_report.md`).
+7. **Hub Export & Results Archive:** Copies `MODEL_CARD.md`, optionally pushes to `convoicon/spancall-lean-v4-modernbert-8k`, and writes a `.tar.gz` results archive."""
     ),
     _md("## 0. Pull Code, Install Dependencies & Configure Run"),
     _code(
@@ -138,6 +140,14 @@ EFFECTIVE_BATCH      = 128       # accum = 128 / 16 = 8
 MAX_TOKENS_PER_BATCH = 16384     # ~10-11 GB peak VRAM with GRAD_CHECKPOINTING=True (drop to 12288 if tight on 12 GB)
 GRAD_CHECKPOINTING   = True      # Required for 8K context in ~12 GB VRAM (~0.30 MB/tok vs ~1.37 MB/tok)
 SEED                 = 42
+
+# --- Evaluation Knobs (HF v4 + Frozen v3.3) ---
+EVAL_BATCH_SIZE      = 8         # Safe for 12 GB VRAM on 8K hermes_agent_traces_eval
+EVAL_WORKERS         = NUM_WORKERS
+MAX_V4_EVAL_ROWS     = 2000      # Per-source cap on HF v4 *_eval splits (0 = full split)
+RUN_V3_3_EVAL        = True      # Also run frozen v3.3 Tier 1 & Tier 2 eval + export_v3_3_results.py
+EVAL_V3_3_DIR        = str(PROJECT_ROOT / "data" / "eval_v3_3")
+ADV_LIMIT            = 500       # Adversarial cap matching v3.3 fair eval
 
 # --- Output & Optional HF Hub Push ---
 EXPERIMENT_NAME      = "spancall_v4_modernbert_8k"
@@ -482,9 +492,211 @@ v4_summaries, _ = run_simple_tau_retail(
 display(Markdown("### v4 ModernBERT-8K Verification (16-Task Extended τ-bench, Offline Backend)\\n" + _format_markdown_table(v4_summaries)))
 """
     ),
-    _md("## 6. (Optional) Push v4 ModernBERT-8K Checkpoint to Hugging Face Hub"),
+    _md("## 6a. Two-Step Held-Out Evaluation on HF `v4` `*_eval` Splits"),
     _code(
-        """if HF_TOKEN and HF_REPO_ID:
+        """from spancall.eval.toolcall.evaluator import ToolCallEvaluator
+
+
+def _res_to_pred_dict(s, res):
+    return {
+        "sample_id": s.sample_id,
+        "stratum": s.stratum.value,
+        "hit": bool(res.hit),
+        "status": getattr(res, "status", "hit" if res.hit else "abstain"),
+        "tool_name": res.tool_name,
+        "payload": res.payload,
+        "payload_partial": getattr(res, "payload_partial", {}),
+        "calls": [c.as_dict() for c in (getattr(res, "calls", None) or [])],
+        "confidence": float(getattr(res, "confidence", res.accept_score) or 0.0),
+        "joint_margin": float(getattr(res, "joint_margin", 0.0) or 0.0),
+        "abstain_reason": res.abstain_reason,
+        "latency_ms": float(getattr(res, "latency_ms", 0.0) or 0.0),
+    }
+
+
+_tc_eval = ToolCallEvaluator()
+v4_eval_summary = {}
+_md_rows = [
+    "| Split | n | Exact Call | Tool Acc | Param F1 | Hit Rate | Prec@Hit | FalseHit@A | Wall (s) |",
+    "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+]
+
+for src in DATA_SOURCES:
+    split_name = f"{src}_eval"
+    try:
+        ds_ev = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=split_name)
+    except Exception as exc:
+        print(f"[v4-eval] {split_name} unavailable ({exc}) — skipped")
+        continue
+    ds_ev = ds_ev.filter(lambda x: x["n_calls"] <= 1)
+    if MAX_V4_EVAL_ROWS and len(ds_ev) > MAX_V4_EVAL_ROWS:
+        ds_ev = ds_ev.select(range(MAX_V4_EVAL_ROWS))
+    samples = [UnifiedSample.from_dict(json.loads(raw)) for raw in ds_ev["payload_json"]]
+    if not samples:
+        continue
+    batch_in = [
+        {
+            "candidate_schemas": s.tools,
+            "utterance": s.utterance,
+            "recent_context": s.recent_context,
+            "now": s.current_time_iso,
+        }
+        for s in samples
+    ]
+    t0 = time.perf_counter()
+    results = v4_resolver.resolve_candidates_batch(
+        batch_in, batch_size=EVAL_BATCH_SIZE, num_workers=EVAL_WORKERS
+    )
+    wall_s = time.perf_counter() - t0
+    preds = [_res_to_pred_dict(s, res) for s, res in zip(samples, results)]
+
+    out_p = Path(RESULTS_DIR) / f"preds_v4_{split_name}_twostep.jsonl"
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with out_p.open("w", encoding="utf-8") as out_fh:
+        for rec in preds:
+            out_fh.write(json.dumps(rec, default=str) + "\\n")
+
+    m = _tc_eval.evaluate(samples, preds)
+    v4_eval_summary[split_name] = {
+        "n": int(m.total_samples),
+        "exact_payload_match": float(m.exact_payload_match),
+        "tool_accuracy": float(m.tool_accuracy),
+        "param_f1": float(m.param_f1),
+        "hit_rate": float(m.hit_rate),
+        "precision_at_hit": float(m.precision_at_hit),
+        "false_hit_rate_on_a": float(m.false_hit_rate_on_a),
+        "wall_s": round(wall_s, 1),
+    }
+    _md_rows.append(
+        f"| `{split_name}` | {m.total_samples} | {m.exact_payload_match:.4f} | "
+        f"{m.tool_accuracy:.4f} | {m.param_f1:.4f} | {m.hit_rate:.4f} | "
+        f"{m.precision_at_hit:.4f} | {m.false_hit_rate_on_a:.4f} | {wall_s:.1f} |"
+    )
+    print(f"[v4-eval] {split_name:<26} n={len(samples):>5} exact={m.exact_payload_match:.4f} wall={wall_s:.1f}s -> {out_p}")
+
+with open(Path(RESULTS_DIR) / "v4_eval_summary.json", "w", encoding="utf-8") as fh:
+    json.dump(v4_eval_summary, fh, indent=2)
+    fh.write("\\n")
+
+display(Markdown("### HF `v4` Held-Out Two-Step Evaluation\\n" + "\\n".join(_md_rows)))
+"""
+    ),
+    _md("## 6b. Frozen `v3.3` Tier 1 & Tier 2 Fair Eval + Audited Export (`export_v3_3_results.py`)"),
+    _code(
+        """from spancall.eval.llm_parity import verify_eval_manifest
+
+if not RUN_V3_3_EVAL:
+    print("[v3.3-eval] Skipped (RUN_V3_3_EVAL=False).")
+else:
+    _manifest_path = Path(EVAL_V3_3_DIR) / "manifest.json"
+    if not _manifest_path.is_file():
+        _v3_3_raw = Path(PROJECT_ROOT) / "data" / "v3_3_raw_from_hf"
+        _v3_3_raw.mkdir(parents=True, exist_ok=True)
+        _v3_3_src_splits = [
+            "hermes_eval",
+            "xlam_eval",
+            "hermes_test_ood_schema",
+            "xlam_test_ood_schema",
+            "hermes_test_ood_para",
+            "xlam_test_ood_para",
+            "hermes_test_adversarial",
+            "xlam_test_adversarial",
+        ]
+        for _sp in _v3_3_src_splits:
+            _dst = _v3_3_raw / f"{_sp}.jsonl"
+            if _dst.is_file():
+                continue
+            try:
+                _ds = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=_sp)
+            except Exception as _exc:
+                print(f"[v3.3-eval] HF split {_sp} unavailable ({_exc}) — skipped")
+                continue
+            with _dst.open("w", encoding="utf-8") as _fh:
+                for _raw in _ds["payload_json"]:
+                    _fh.write(_raw.rstrip("\\n") + "\\n")
+            print(f"[v3.3-eval] Exported {_sp:<26} n={len(_ds):>5} -> {_dst}")
+        subprocess.run(
+            [
+                sys.executable,
+                str(PROJECT_ROOT / "scripts" / "build_fair_eval_v3_3.py"),
+                "--data-dir", str(_v3_3_raw),
+                "--out-dir", EVAL_V3_3_DIR,
+                "--seed", str(SEED),
+                "--adv-limit", str(ADV_LIMIT),
+            ],
+            check=True,
+        )
+
+    _v3_3_manifest = verify_eval_manifest(EVAL_V3_3_DIR)
+    print("[v3.3-eval] Verified frozen eval manifest:", len(_v3_3_manifest["splits"]), "splits")
+
+    V3_3_TARGET_SPLITS = [
+        "fair_hermes_eval",
+        "fair_xlam_eval",
+        "full_hermes_eval",
+        "full_xlam_eval",
+        "full_hermes_test_ood_schema",
+        "full_xlam_test_ood_schema",
+        "full_hermes_test_ood_para",
+        "full_xlam_test_ood_para",
+        "full_hermes_test_adversarial",
+        "full_xlam_test_adversarial",
+    ]
+    for _sp in V3_3_TARGET_SPLITS:
+        if _sp not in _v3_3_manifest["splits"]:
+            print(f"[v3.3-eval] {_sp} not in manifest — skipped")
+            continue
+        _src = Path(EVAL_V3_3_DIR) / _v3_3_manifest["splits"][_sp]["filename"]
+        _out_p = Path(RESULTS_DIR) / f"preds_{_sp}_twostep.jsonl"
+        _samples = []
+        with _src.open(encoding="utf-8") as _fh:
+            for _line in _fh:
+                if _line.strip():
+                    _samples.append(UnifiedSample.from_dict(json.loads(_line)))
+        _batch_in = [
+            {
+                "candidate_schemas": s.tools,
+                "utterance": s.utterance,
+                "recent_context": s.recent_context,
+                "now": s.current_time_iso,
+            }
+            for s in _samples
+        ]
+        _t0 = time.perf_counter()
+        _results = v4_resolver.resolve_candidates_batch(
+            _batch_in, batch_size=EVAL_BATCH_SIZE, num_workers=EVAL_WORKERS
+        )
+        _wall_s = time.perf_counter() - _t0
+        with _out_p.open("w", encoding="utf-8") as _out_fh:
+            for _s, _res in zip(_samples, _results):
+                _out_fh.write(json.dumps(_res_to_pred_dict(_s, _res), default=str) + "\\n")
+        print(f"[v3.3-eval] {_sp:<30} n={len(_samples):>5} wall={_wall_s:.1f}s -> {_out_p}")
+
+    EXPORT_DIR = Path(RESULTS_DIR) / "export"
+    subprocess.run(
+        [
+            sys.executable,
+            str(PROJECT_ROOT / "scripts" / "export_v3_3_results.py"),
+            "--eval-dir", EVAL_V3_3_DIR,
+            "--results-dir", RESULTS_DIR,
+            "--out-dir", str(EXPORT_DIR),
+            "--bootstrap-n", "0",
+        ],
+        check=True,
+    )
+    print((EXPORT_DIR / "audit_report.md").read_text(encoding="utf-8"))
+"""
+    ),
+    _md("## 7. (Optional) Push v4 ModernBERT-8K Checkpoint to Hugging Face Hub & Archive Results"),
+    _code(
+        """import shutil
+import tarfile
+
+_model_card_src = PROJECT_ROOT / "MODEL_CARD.md"
+if _model_card_src.is_file():
+    shutil.copy2(_model_card_src, os.path.join(CHECKPOINT_DIR, "README.md"))
+
+if HF_TOKEN and HF_REPO_ID:
     from huggingface_hub import HfApi
 
     api = HfApi(token=HF_TOKEN)
@@ -493,6 +705,15 @@ display(Markdown("### v4 ModernBERT-8K Verification (16-Task Extended τ-bench, 
     print(f"[hf] Pushed v4 ModernBERT-8K checkpoint -> https://huggingface.co/{HF_REPO_ID}")
 else:
     print("[hf] Skipped push (set HF_TOKEN and HF_REPO_ID to upload).")
+
+_src_manifest = Path(EVAL_V3_3_DIR) / "manifest.json"
+if _src_manifest.is_file():
+    shutil.copy2(_src_manifest, Path(RESULTS_DIR) / "eval_manifest.json")
+
+_archive = Path(RESULTS_DIR).with_suffix(".tar.gz")
+with tarfile.open(_archive, "w:gz") as _tar:
+    _tar.add(RESULTS_DIR, arcname=Path(RESULTS_DIR).name)
+print(f"[archive] Wrote {_archive}")
 """
     ),
 ]
