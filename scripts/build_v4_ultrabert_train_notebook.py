@@ -47,7 +47,7 @@ CELLS: List[Dict[str, Any]] = [
 
 End-to-end training & verification notebook for **SpanCall v4**:
 1. **Backbone Compatibility & 1K–32K Scaling Probe:** Verifies `dmis-lab/UltraBERT-380M` (`trust_remote_code=True`, fast tokenizer offsets, marker resizing, backward gradient flow, latency & VRAM up to 32K).
-2. **Complex Multi-Turn Data Preparation:** Ingests and unrolls `lambda/hermes-agent-reasoning-traces` (`kimi` + `glm-5.1`, stripping `<think>` blocks, flattening `tool_output` rows, and emitting `post_tool_stop` abstention turns) alongside `hermes` and `xlam`.
+2. **Native HF Multi-Turn Data Mix (`convoicon/spancall`, config `v4`, `seed=42`):** Pulls pre-aligned `hermes_agent_traces` (`kimi` + `glm-5.1`) + `hermes` + `xlam` natively via `datasets.load_dataset` (Parquet/Arrow, no local JSONL prep), subsampling `train` to `DATA_FRACTION` (default `0.2` for testing).
 3. **Long-Context Tensorization:** Packs 3–12 candidate tools + up to 12K tokens of `<|ctx_recent|>` with live progress and token-length percentiles.
 4. **Training (`LeanTrainer`):** Trains `UltraBERT-380M` in `bf16` with macro-averaged dev early stopping across separated corpora (`dev_hermes_agent`, `dev_hermes`, `dev_xlam`).
 5. **Agentic Verification & Hub Export:** Persists `resolve_config.json` (with `trust_remote_code: true`), runs an immediate 16-task τ-bench `prefetch_router` sanity check, and optionally pushes to Hugging Face Hub."""
@@ -119,11 +119,11 @@ MAX_CANDS           = 1024
 MAX_DEV_ROWS        = 2000      # Per-source cap on dev rows to keep tensorization & eval fast
 
 # --- Data & Training Knobs ---
+HF_DATASET_ID       = "convoicon/spancall"
+HF_DATASET_CONFIG   = "v4"
 DATA_SOURCES        = ["hermes_agent_traces", "hermes", "xlam"]
 DATA_FRACTION       = 0.2       # Fraction of each source's train split to tensorize & train on (1.0 = full)
-NUM_WORKERS         = max(8, min(12, os.cpu_count() or 8))  # Force min 8 parallel workers for prepare_data & tensorization
-# Set TRACE_LIMIT (e.g. 500) for a fast end-to-end smoke run; None = full dataset.
-TRACE_LIMIT         = None
+NUM_WORKERS         = min(8, os.cpu_count() or 2)  # Match actual CPU cores to avoid oversubscription on 2-core Colab
 NUM_EPOCHS          = 3
 MICRO_BATCH_SIZE    = 8
 EFFECTIVE_BATCH     = 128
@@ -133,7 +133,6 @@ SEED                = 42
 
 # --- Output & Optional HF Hub Push ---
 EXPERIMENT_NAME     = "spancall_v4_ultrabert_32k"
-DATA_DIR            = str(PROJECT_ROOT / "data" / f"processed_v4_f{int(round(DATA_FRACTION * 100))}")
 TENSOR_DIR          = str(PROJECT_ROOT / "data" / f"tensorized_v4_ultrabert_f{int(round(DATA_FRACTION * 100))}")
 RESULTS_DIR         = str(PROJECT_ROOT / "results" / "v4_ultrabert")
 HF_REPO_ID          = "convoicon/spancall-lean-v4-ultrabert"
@@ -175,11 +174,13 @@ if ok_lens and MAX_SEQ_LEN not in ok_lens:
     print(f"WARNING: Configured MAX_SEQ_LEN={MAX_SEQ_LEN} did not pass probe. Max passing len={max(ok_lens)}.")
 """
     ),
-    _md("## 2. Prepare Complex Multi-Turn Data (`lambda/hermes-agent-reasoning-traces` + `hermes` + `xlam`)"),
+    _md("## 2. Load Complex Multi-Turn Data Natively from Hugging Face (`convoicon/spancall`, config `v4`)"),
     _code(
         """import json
+import random
 import yaml
 from pathlib import Path
+from datasets import load_dataset
 
 with open("configs/v4_ultrabert_32k.yaml", "r", encoding="utf-8") as fh:
     v4_cfg = yaml.safe_load(fh)
@@ -193,43 +194,29 @@ v4_cfg["model"]["torch_dtype"] = TORCH_DTYPE
 v4_cfg["data"]["pack_tools"] = PACK_TOOLS
 v4_cfg["data"]["recent"]["context_budget_tokens"] = CONTEXT_BUDGET_TOK
 
-if TRACE_LIMIT is not None:
-    for src in v4_cfg["data"]["sources"]:
-        src["limit"] = int(TRACE_LIMIT)
-
 COLAB_CFG_PATH = str(PROJECT_ROOT / "configs" / "colab_v4_ultrabert_32k.yaml")
 with open(COLAB_CFG_PATH, "w", encoding="utf-8") as fh:
     yaml.safe_dump(v4_cfg, fh, sort_keys=False)
 
-from scripts.prepare_data import main as prepare_data_main
-
-FORCE_REBUILD_DATA = False
-if FORCE_REBUILD_DATA or not (Path(DATA_DIR) / "prepare_report.json").is_file():
-    prep_argv = [
-        "--config", COLAB_CFG_PATH,
-        "--sources", *DATA_SOURCES,
-        "--output_dir", DATA_DIR,
-        "--seed", str(SEED),
-        "--fraction", str(DATA_FRACTION),
-        "--workers", str(NUM_WORKERS),
-    ]
-    print("Running prepare_data:", " ".join(prep_argv), flush=True)
-    prepare_data_main(prep_argv)
-else:
-    print(f"Reusing existing prepared data in {DATA_DIR}")
-
-report_path = Path(DATA_DIR) / "prepare_report.json"
-if report_path.is_file():
-    rep = json.loads(report_path.read_text(encoding="utf-8"))
-    print("\\nPrepare report summary:")
-    for src_name, src_rep in (rep.get("sources") or {"single": rep}).items():
-        splits = src_rep.get("splits") or {}
-        tr_info = splits.get("train") or {}
-        dv_info = splits.get("dev") or {}
-        print(
-            f"  [{src_name}] train={tr_info.get('count', 0)} (F={tr_info.get('stratum_f', 0)}, A={tr_info.get('stratum_a', 0)}) | "
-            f"dev={dv_info.get('count', 0)}"
-        )
+train_datasets = {}
+dev_datasets = {}
+for src in DATA_SOURCES:
+    ds_tr = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=f"{src}_train")
+    ds_dv = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=f"{src}_dev")
+    full_tr_n = len(ds_tr)
+    if 0.0 < DATA_FRACTION < 1.0 and full_tr_n > 0:
+        k = max(1, int(round(full_tr_n * DATA_FRACTION)))
+        rng = random.Random(SEED)
+        idxs = sorted(rng.sample(range(full_tr_n), k))
+        ds_tr = ds_tr.select(idxs)
+    if MAX_DEV_ROWS and len(ds_dv) > MAX_DEV_ROWS:
+        ds_dv = ds_dv.select(range(MAX_DEV_ROWS))
+    train_datasets[src] = ds_tr
+    dev_datasets[src] = ds_dv
+    print(
+        f"Source {src:<20}: train={len(ds_tr):6d}/{full_tr_n:6d} (frac={DATA_FRACTION}) | "
+        f"dev={len(ds_dv):5d}"
+    )
 """
     ),
     _md("## 3. Long-Context Tensorization (`tensorize_sample_lean` @ `MAX_SEQ_LEN`)"),
@@ -254,31 +241,21 @@ if hasattr(tok, "model_max_length"):
     tok.model_max_length = MAX_SEQ_LEN
 mask_builder = CandidateMaskBuilder(max_seq_len=MAX_SEQ_LEN, max_span_width=MAX_SPAN_WIDTH)
 
-data_root = Path(DATA_DIR)
 tensor_root = Path(TENSOR_DIR)
 tensor_root.mkdir(parents=True, exist_ok=True)
 
-
-def _read_jsonl_lines(path: Path):
-    if not path.is_file():
-        return []
-    return [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
-
-
-# Collect train & dev files per configured source
+# Collect train & dev splits natively from Arrow datasets (zero local JSONL prep)
 train_lines = []
 dev_by_source = {}
 pool_tools = []
 for src in DATA_SOURCES:
-    tr_p = data_root / f"{src}_train.jsonl"
-    dv_p = data_root / f"{src}_dev.jsonl"
-    tr_l = _read_jsonl_lines(tr_p)
-    dv_l = _read_jsonl_lines(dv_p)
-    print(f"Source {src:<20}: train_rows={len(tr_l):6d} | dev_rows={len(dv_l):5d}")
+    ds_tr = train_datasets[src].filter(lambda x: x["n_calls"] <= 1)
+    ds_dv = dev_datasets[src].filter(lambda x: x["n_calls"] <= 1)
+    tr_l = ds_tr["payload_json"]
+    dv_l = ds_dv["payload_json"]
+    print(f"Source {src:<20} (1-call/abstain): train_rows={len(tr_l):6d} | dev_rows={len(dv_l):5d}")
     train_lines.extend(tr_l)
     if dv_l:
-        if MAX_DEV_ROWS and len(dv_l) > MAX_DEV_ROWS:
-            dv_l = dv_l[:MAX_DEV_ROWS]
         dev_by_source[f"dev_{src}"] = dv_l
     for raw in tr_l[:2000]:
         pool_tools.extend(UnifiedSample.from_dict(json.loads(raw)).tools)

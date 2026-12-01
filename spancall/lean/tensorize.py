@@ -93,6 +93,9 @@ def _snap_token_range(
     return (first, last) if first is not None else None
 
 
+_DEFAULT_SNAP_TOKEN_RANGE = _snap_token_range
+
+
 def _recent_rows(
     sample: UnifiedSample,
     tools: Optional[Sequence[Any]] = None,
@@ -398,14 +401,25 @@ def _tensorize_abstain_sample(
             stats["dropped_over_length"] = int(stats.get("dropped_over_length", 0)) + 1
         return None
 
+    try:
+        from spancall.model.masks import _RowCtx
+        abstain_ctx = _RowCtx.for_row(out.entries, offsets, max_seq_len)
+    except Exception:
+        abstain_ctx = None
+
+    def _snap_abstain(cs: int, ce: int) -> Optional[Tuple[int, int]]:
+        if ce <= cs:
+            return None
+        if _snap_token_range is _DEFAULT_SNAP_TOKEN_RANGE and abstain_ctx is not None:
+            return abstain_ctx.snap_char_range(cs, ce)
+        return _snap_token_range(cs, ce, offsets, max_seq_len)
+
     utt_entries = [e for e in out.entries if getattr(e, "segment", None) == "utterance"]
     if not utt_entries:
         return None
-    usnap = _snap_token_range(
+    usnap = _snap_abstain(
         min(e.char_start for e in utt_entries),
         max(e.char_end for e in utt_entries),
-        offsets,
-        max_seq_len,
     )
     if usnap is None:
         return None
@@ -417,7 +431,7 @@ def _tensorize_abstain_sample(
     ]
     tool_positions: List[int] = []
     for e in t_entries:
-        tsnap = _snap_token_range(e.char_start, e.char_end, offsets, max_seq_len)
+        tsnap = _snap_abstain(e.char_start, e.char_end)
         tool_positions.append(PAD_INDEX if tsnap is None else tsnap[0])
 
     n_live_tools = int(sum(1 for p in tool_positions if p >= 0))
@@ -638,13 +652,28 @@ def tensorize_sample_lean(
             stats["dropped_over_length"] = int(stats.get("dropped_over_length", 0)) + 1
         return None
 
+    # Build shared row-level token & entry index ONCE right after tokenization
+    # so utterance, tool, param snapping and all K mask builds use O(log L) bisect.
+    try:
+        from spancall.model.masks import _RowCtx  # local import: avoid import cycle
+        row_ctx = _RowCtx.for_row(out.entries, offsets, max_seq_len)
+    except Exception:  # pragma: no cover - never let an optimisation break tensorization
+        row_ctx = None
+
+    def _snap_fast(cs: int, ce: int) -> Optional[Tuple[int, int]]:
+        if ce <= cs:
+            return None
+        if _snap_token_range is _DEFAULT_SNAP_TOKEN_RANGE and row_ctx is not None:
+            return row_ctx.snap_char_range(cs, ce)
+        return _snap_token_range(cs, ce, offsets, max_seq_len)
+
     # Utterance extent
     utt_entries = [e for e in out.entries if getattr(e, "segment", None) == "utterance"]
     if not utt_entries:
         return None
     u_cs = min(e.char_start for e in utt_entries)
     u_ce = max(e.char_end for e in utt_entries)
-    usnap = _snap_token_range(u_cs, u_ce, offsets, max_seq_len)
+    usnap = _snap_fast(u_cs, u_ce)
     if usnap is None:
         return None
     utt_starts, utt_ends = usnap
@@ -658,7 +687,7 @@ def tensorize_sample_lean(
     tool_positions: List[int] = []
     tool_snap_misses = 0
     for e in t_entries:
-        tsnap = _snap_token_range(e.char_start, e.char_end, offsets, max_seq_len)
+        tsnap = _snap_fast(e.char_start, e.char_end)
         if tsnap is None:
             # ``PAD_INDEX`` (-1), NEVER 0: the trainer masks dead anchors with
             # ``tool_positions < 0`` and 0 is a real token (``<|cls|>``), so a
@@ -746,7 +775,7 @@ def tensorize_sample_lean(
             key = (call_tool.name, param.name)
             ai = anchor_index_by_key.get(key)
             if ai is None:
-                psnap = _snap_token_range(e.char_start, e.char_end, offsets, max_seq_len)
+                psnap = _snap_fast(e.char_start, e.char_end)
                 if psnap is None:
                     param_snap_misses += 1
                     anchors.append(PAD_INDEX)
@@ -795,14 +824,31 @@ def tensorize_sample_lean(
                 return ci
         return None
 
-    # One snapshot of the row's indexes, shared by all K parameters. Building it
-    # here (rather than letting build_param_masks rebuild it per param) is what
-    # turns O(K·E·n) entry snapping into O(E·n) plus K O(1) lookups.
-    try:
-        from spancall.model.masks import _RowCtx  # local import: avoid import cycle
-        row_ctx = _RowCtx.for_row(out.entries, offsets, max_seq_len)
-    except Exception:  # pragma: no cover - never let an optimisation break tensorization
-        row_ctx = None
+    # Reuse row_ctx built above across all K parameters.
+    # Cache (span_idx, val_lower_idx) for free-string params (identical candidate
+    # lists up to the trailing <|null|> slot) to avoid O(K · targets · |cands|) scans.
+    _free_str_idx_cache: Dict[bool, Tuple[Dict[Tuple[int, int], List[int]], Dict[str, List[int]]]] = {}
+
+    def _get_cand_indexes(
+        cands_list: List[Any],
+        param_obj: Any,
+        has_null: bool,
+    ) -> Tuple[Dict[Tuple[int, int], List[int]], Dict[str, List[int]]]:
+        raw_t = (getattr(param_obj, "param_type", None) or "string").strip().lower()
+        is_plain_str = (raw_t in ("string", "['string', 'null']", '["string", "null"]')) and not getattr(param_obj, "enum", None)
+        if is_plain_str and has_null in _free_str_idx_cache:
+            return _free_str_idx_cache[has_null]
+        by_span: Dict[Tuple[int, int], List[int]] = {}
+        by_val: Dict[str, List[int]] = {}
+        for ci, c in enumerate(cands_list):
+            by_span.setdefault((c.char_start, c.char_end), []).append(ci)
+            cv = c.canon_value
+            if cv is not None:
+                by_val.setdefault(str(cv).strip().lower(), []).append(ci)
+        res = (by_span, by_val)
+        if is_plain_str:
+            _free_str_idx_cache[has_null] = res
+        return res
 
     for spec in anchor_specs:
         param = spec["param"]
@@ -857,6 +903,14 @@ def tensorize_sample_lean(
             ambiguous_anchors += 1
 
         if is_stratum_f:
+            _cand_indexes: Optional[Tuple[Dict[Tuple[int, int], List[int]], Dict[str, List[int]]]] = None
+
+            def _indexes() -> Tuple[Dict[Tuple[int, int], List[int]], Dict[str, List[int]]]:
+                nonlocal _cand_indexes
+                if _cand_indexes is None:
+                    _cand_indexes = _get_cand_indexes(cands, param, null_ci is not None)
+                return _cand_indexes
+
             for t in targets:
                 if t.target_type == "unresolved":
                     continue
@@ -866,24 +920,7 @@ def tensorize_sample_lean(
                         matched_cis.append(null_ci)
                     continue
                 found = False
-                # Span match FIRST: the same value can legitimately appear at
-                # several distinct positions ("move Tokyo to Tokyo"), and those
-                # are DISTINCT candidates that must each become a positive.
-                # Matching by value first used to ``break`` on the first equal
-                # candidate, so every later mention of the same value collapsed
-                # into that one slot and ``max_pos`` could never exceed 1 --
-                # which silently disabled the multi-positive marginal likelihood
-                # in compute_lean_pointer_loss (R7).
                 span_hits: List[int] = []
-                # Resolve the target against THIS render. A pre-v2 target only
-                # carries absolute ``char_*`` offsets, which address whichever
-                # render the aligner produced (single-tool, or an older
-                # template revision). When the render-invariant
-                # ``utt_rel_*`` pair is present it is authoritative: the
-                # utterance text is sanitize-stable, so it maps onto this
-                # render's absolute offsets no matter how many ``<|tool|>``
-                # blocks training packed. Falls back to the absolute pair for
-                # context targets and for legacy rows that lack the rel pair.
                 t_start, t_end = t.char_start, t.char_end
                 if t.utt_rel_start is not None and t.utt_rel_end is not None:
                     resolved = resolve_utterance_span(
@@ -895,40 +932,36 @@ def tensorize_sample_lean(
                     if resolved is not None:
                         t_start, t_end = resolved
                     elif stats is not None:
-                        # Counted, never silent: a rel pair that does not map
-                        # onto this render means the utterance text drifted
-                        # (sanitization change) and the label is unusable.
                         stats["utt_rel_unresolved"] = int(
                             stats.get("utt_rel_unresolved", 0)
                         ) + 1
                 if t_start is not None and t_end is not None:
-                    for ci, c in enumerate(cands):
-                        if c.char_start == t_start and c.char_end == t_end:
-                            span_hits.append(ci)
+                    by_span, _ = _indexes()
+                    span_hits = list(by_span.get((t_start, t_end), ()))
                 if span_hits:
                     for ci in span_hits:
                         if ci not in matched_cis:
                             matched_cis.append(ci)
                     found = True
                 elif t.canonical_value is not None:
-                    # No usable span (context-derived target): every candidate
-                    # carrying the same canonical value is a valid surface form,
-                    # mirroring the aligner's own "every equal-valued entry is a
-                    # positive" rule for dates. Do NOT break at the first hit.
                     t_str = str(t.canonical_value).strip().lower()
                     t_is_struct = isinstance(t.canonical_value, (dict, list))
-                    for ci, c in enumerate(cands):
-                        if c.canon_value is None:
-                            continue
-                        c_str = str(c.canon_value).strip().lower()
-                        matched_val = (c.canon_value == t.canonical_value or c_str == t_str)
-                        if not matched_val and t_is_struct and isinstance(c.canon_value, str):
-                            parsed_c = safe_parse_literal(c.canon_value)
-                            matched_val = (type(parsed_c) is type(t.canonical_value) and parsed_c == t.canonical_value)
-                        if matched_val:
+                    _, by_val = _indexes()
+                    val_hits = by_val.get(t_str)
+                    if val_hits:
+                        for ci in val_hits:
                             if ci not in matched_cis:
                                 matched_cis.append(ci)
-                            found = True
+                        found = True
+                    if t_is_struct:
+                        for ci, c in enumerate(cands):
+                            if c.canon_value is None or ci in matched_cis:
+                                continue
+                            if isinstance(c.canon_value, str):
+                                parsed_c = safe_parse_literal(c.canon_value)
+                                if type(parsed_c) is type(t.canonical_value) and parsed_c == t.canonical_value:
+                                    matched_cis.append(ci)
+                                    found = True
 
             # L1/T5: classify WHY a Stratum-F param ended up with no positive,
             # BEFORE any fallback runs.
@@ -983,14 +1016,13 @@ def tensorize_sample_lean(
             # multi-call the fallback covers EVERY owning call's demanded value,
             # so a second call cannot lose its supervision to the first one.
             if not matched_cis:
-                for gt_val in demanded:
-                    for ci, c in enumerate(cands):
-                        if c.canon_value is not None:
-                            c_val = str(c.canon_value).strip().lower()
-                            g_val = str(gt_val).strip().lower()
-                            if c.canon_value == gt_val or c_val == g_val:
-                                if ci not in matched_cis:
-                                    matched_cis.append(ci)
+                if demanded:
+                    _, by_val = _indexes()
+                    for gt_val in demanded:
+                        g_val = str(gt_val).strip().lower()
+                        for ci in by_val.get(g_val, ()):
+                            if ci not in matched_cis:
+                                matched_cis.append(ci)
                 # T5: never manufacture a null positive for a ``match_missed``
                 # param. The GT value was extractable and the matcher lost it;
                 # supervising null would teach the model that a wrong answer is

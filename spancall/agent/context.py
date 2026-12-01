@@ -346,14 +346,19 @@ def select_recent_context(
     candidate_rows = [valid_rows[i] for i in keep_indices]
 
     truncated = False
+    final_tokens = 0
     if candidate_rows:
-        # Fast O(N) token budgeting: avoid O(N^2) re-tokenization when popping rows.
+        # Fast O(N) token budgeting: avoid redundant tokenizer.encode calls.
         total_chars = sum(len(r.get("key", "")) + len(r.get("value", "")) + 2 for r in candidate_rows)
-        if tokenizer is None or (total_chars // 2) <= context_budget_tokens:
-            # Conservative char bound guarantees it fits (or fallback estimator when tokenizer=None).
-            while candidate_rows and estimate_tokens(candidate_rows, tokenizer) > context_budget_tokens:
+        if tokenizer is None:
+            while candidate_rows and estimate_tokens(candidate_rows, None) > context_budget_tokens:
                 candidate_rows.pop(0)
                 truncated = True
+            final_tokens = estimate_tokens(candidate_rows, None) if candidate_rows else 0
+        elif total_chars <= context_budget_tokens:
+            # Every token is >= 1 char, so total_chars <= budget guarantees fit
+            # without running tokenizer.encode at all.
+            final_tokens = max(1, total_chars // 4)
         else:
             n_tok = estimate_tokens(candidate_rows, tokenizer)
             if n_tok > context_budget_tokens:
@@ -369,11 +374,13 @@ def select_recent_context(
                     truncated = True
                 candidate_rows = candidate_rows[start_idx:]
                 # Exact final guard against boundary tokenization drift
-                while candidate_rows and estimate_tokens(candidate_rows, tokenizer) > context_budget_tokens:
+                n_tok = estimate_tokens(candidate_rows, tokenizer) if candidate_rows else 0
+                while candidate_rows and n_tok > context_budget_tokens:
                     candidate_rows.pop(0)
                     truncated = True
+                    n_tok = estimate_tokens(candidate_rows, tokenizer) if candidate_rows else 0
+            final_tokens = n_tok
 
-    final_tokens = estimate_tokens(candidate_rows, tokenizer) if candidate_rows else 0
     features = {
         "n_recent_rows": len(candidate_rows),
         "recent_tokens": final_tokens,

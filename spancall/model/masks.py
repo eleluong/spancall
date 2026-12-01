@@ -52,6 +52,8 @@ _DATE_RE = re.compile(
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _URL_RE = re.compile(r"https?://[^\s|]+")
 _PHONE_RE = re.compile(r"\+?\d[\d\s().-]{7,}\d")
+_NON_WORD_RUN_RE = re.compile(r"\W+")
+_RECENT_BAD_CHARS_RE = re.compile(r'["{}\[\]\\]')
 
 
 @dataclass(frozen=True)
@@ -256,7 +258,7 @@ class _RowCtx:
     legend entry).
     """
 
-    __slots__ = ("tindex", "eidx", "snaps", "max_tok", "offsets")
+    __slots__ = ("tindex", "eidx", "snaps", "max_tok", "offsets", "cache")
 
     def __init__(
         self,
@@ -272,6 +274,7 @@ class _RowCtx:
         # rejected when it belongs to a different row's tokenization.
         self.offsets = offsets
         self.snaps: Dict[int, Optional[Tuple[int, int]]] = {}
+        self.cache: Dict[Any, Any] = {}
 
     @classmethod
     def for_row(
@@ -412,30 +415,39 @@ class CandidateMaskBuilder:
         ptype, _is_nullable = _normalize_param_type(param_schema.param_type)
         enum_vals = set(param_schema.enum) if param_schema.enum else None
 
-        # --- split entries by what they can feed -----------------------------
-        targetable = [e for e in legend_entries if e.selectable]
-        ctx_time = [e for e in targetable if e.segment == "ctx_time"]
-        ctx_enum = [e for e in targetable if e.segment == "ctx_enum"]
-        ctx_bool = [e for e in targetable if e.segment == "ctx_meta"
-                    and str(e.kind).lower() == "bool"]
-        ctx_null = [e for e in targetable if e.segment == "ctx_meta"
-                    and str(e.kind).lower() in ("null", "unresolved")]
-        recent_vals = [e for e in targetable if e.segment == "recent"]
-        utterance_entries = [e for e in targetable if e.segment == "utterance"]
-        u_bounds: Optional[Tuple[int, int]] = (
-            (min(e.char_start for e in utterance_entries), max(e.char_end for e in utterance_entries))
-            if utterance_entries
-            else None
-        )
-
-        # Entry -> token span, resolved ONCE per row through ``ctx`` and shared
-        # by every parameter. Previously each of the K params re-ran a full
-        # linear token scan for every targetable entry: O(K·E·n) per row.
-        tok_by_entry: Dict[int, Tuple[int, int]] = {}
-        for e in targetable:
-            r = ctx.snap(e)
-            if r is not None:
-                tok_by_entry[id(e)] = r
+        # --- split entries by what they can feed (cached once per row) -------
+        part_key = ("partitions", id(legend_entries))
+        parts = ctx.cache.get(part_key)
+        if parts is None:
+            targetable = [e for e in legend_entries if e.selectable]
+            ctx_time = [e for e in targetable if e.segment == "ctx_time"]
+            ctx_enum = [e for e in targetable if e.segment == "ctx_enum"]
+            ctx_bool = [e for e in targetable if e.segment == "ctx_meta"
+                        and str(e.kind).lower() == "bool"]
+            ctx_null = [e for e in targetable if e.segment == "ctx_meta"
+                        and str(e.kind).lower() in ("null", "unresolved")]
+            recent_vals = [e for e in targetable if e.segment == "recent"]
+            utterance_entries = [e for e in targetable if e.segment == "utterance"]
+            u_bounds: Optional[Tuple[int, int]] = (
+                (min(e.char_start for e in utterance_entries), max(e.char_end for e in utterance_entries))
+                if utterance_entries
+                else None
+            )
+            tok_by_entry: Dict[int, Tuple[int, int]] = {}
+            for e in targetable:
+                r = ctx.snap(e)
+                if r is not None:
+                    tok_by_entry[id(e)] = r
+            parts = (
+                ctx_time, ctx_enum, ctx_bool, ctx_null,
+                recent_vals, utterance_entries, u_bounds, tok_by_entry,
+            )
+            ctx.cache[part_key] = parts
+        else:
+            (
+                ctx_time, ctx_enum, ctx_bool, ctx_null,
+                recent_vals, utterance_entries, u_bounds, tok_by_entry,
+            ) = parts
 
         # --- boolean ---------------------------------------------------------
         if ptype == "boolean":
@@ -471,7 +483,7 @@ class CandidateMaskBuilder:
                     r[0], r[1], e.char_start, e.char_end, "time", e.value, eidx.of(e)))
             cands.extend(self._regex_candidates(
                 _DATE_RE, utterance_text, token_offsets, "utterance", "time",
-                char_bounds=u_bounds, max_tok=max_tok))
+                char_bounds=u_bounds, max_tok=max_tok, tindex=ctx.tindex))
             # date recent values (whole leaf entries + regex sub-spans in multi-word recent rows)
             for e in recent_vals:
                 if isinstance(e.value, str) and _DATE_RE.fullmatch(e.value.strip()):
@@ -481,7 +493,7 @@ class CandidateMaskBuilder:
                             r[0], r[1], e.char_start, e.char_end, "recent", e.value.strip(), eidx.of(e)))
             cands.extend(self._recent_regex_candidates(
                 _DATE_RE, recent_vals, utterance_text, token_offsets, eidx,
-                existing=cands, max_tok=max_tok))
+                existing=cands, max_tok=max_tok, tindex=ctx.tindex))
             cands.extend(self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema))
             return self._pack(cands, max_cands)
 
@@ -489,7 +501,7 @@ class CandidateMaskBuilder:
         if ptype in ("integer", "number"):
             cands.extend(self._regex_candidates(
                 _NUMERIC_RE, utterance_text, token_offsets, "utterance", "numeric",
-                char_bounds=u_bounds, max_tok=max_tok))
+                char_bounds=u_bounds, max_tok=max_tok, tindex=ctx.tindex))
             # numeric recent value interiors (whole leaf entries + regex sub-spans in multi-word recent rows)
             for e in recent_vals:
                 if not self._looks_numeric(e.value):
@@ -501,7 +513,7 @@ class CandidateMaskBuilder:
                     r[0], r[1], e.char_start, e.char_end, "recent", e.value, eidx.of(e)))
             cands.extend(self._recent_regex_candidates(
                 _NUMERIC_RE, recent_vals, utterance_text, token_offsets, eidx,
-                existing=cands, max_tok=max_tok))
+                existing=cands, max_tok=max_tok, tindex=ctx.tindex))
             cands.extend(self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema))
             return self._pack(cands, max_cands)
 
@@ -511,7 +523,7 @@ class CandidateMaskBuilder:
                      "phone": _PHONE_RE}.get(ptype, _EMAIL_RE)
             cands.extend(self._regex_candidates(
                 regex, utterance_text, token_offsets, "utterance", ptype,
-                char_bounds=u_bounds, max_tok=max_tok))
+                char_bounds=u_bounds, max_tok=max_tok, tindex=ctx.tindex))
             # recent value interiors + regex sub-spans inside multi-word recent rows
             for e in recent_vals:
                 r = tok_by_entry.get(id(e))
@@ -521,7 +533,7 @@ class CandidateMaskBuilder:
                     r[0], r[1], e.char_start, e.char_end, "recent", e.value, eidx.of(e)))
             cands.extend(self._recent_regex_candidates(
                 regex, recent_vals, utterance_text, token_offsets, eidx,
-                existing=cands, max_tok=max_tok))
+                existing=cands, max_tok=max_tok, tindex=ctx.tindex))
             cands.extend(self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema))
             return self._pack(cands, max_cands)
 
@@ -530,6 +542,7 @@ class CandidateMaskBuilder:
             cands.extend(self._balanced_block_candidates(
                 "{", "}", utterance_text, token_offsets, eidx,
                 recent_vals=recent_vals, char_bounds=u_bounds, max_tok=max_tok,
+                tindex=ctx.tindex,
             ))
             cands.extend(self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema))
             return self._pack(cands, max_cands)
@@ -539,6 +552,7 @@ class CandidateMaskBuilder:
             bracket_cands = self._balanced_block_candidates(
                 "[", "]", utterance_text, token_offsets, eidx,
                 recent_vals=recent_vals, char_bounds=u_bounds, max_tok=max_tok,
+                tindex=ctx.tindex,
             )
             cands.extend(bracket_cands)
             items_type = (getattr(param_schema, "items_type", None) or "string").strip().lower()
@@ -561,7 +575,7 @@ class CandidateMaskBuilder:
             elif items_type in ("integer", "number"):
                 cands.extend(self._regex_candidates(
                     _NUMERIC_RE, utterance_text, token_offsets, "utterance", "numeric",
-                    char_bounds=u_bounds, max_tok=max_tok))
+                    char_bounds=u_bounds, max_tok=max_tok, tindex=ctx.tindex))
                 for e in recent_vals:
                     if self._looks_numeric(e.value):
                         r = tok_by_entry.get(id(e))
@@ -570,7 +584,7 @@ class CandidateMaskBuilder:
                                 r[0], r[1], e.char_start, e.char_end, "recent", e.value, eidx.of(e)))
                 cands.extend(self._recent_regex_candidates(
                     _NUMERIC_RE, recent_vals, utterance_text, token_offsets, eidx,
-                    existing=cands, max_tok=max_tok))
+                    existing=cands, max_tok=max_tok, tindex=ctx.tindex))
             elif items_type in ("date", "datetime", "time"):
                 for e in ctx_time:
                     r = tok_by_entry.get(id(e))
@@ -579,20 +593,27 @@ class CandidateMaskBuilder:
                             r[0], r[1], e.char_start, e.char_end, "time", e.value, eidx.of(e)))
                 cands.extend(self._regex_candidates(
                     _DATE_RE, utterance_text, token_offsets, "utterance", "time",
-                    char_bounds=u_bounds, max_tok=max_tok))
+                    char_bounds=u_bounds, max_tok=max_tok, tindex=ctx.tindex))
                 cands.extend(self._recent_regex_candidates(
                     _DATE_RE, recent_vals, utterance_text, token_offsets, eidx,
-                    existing=cands, max_tok=max_tok))
+                    existing=cands, max_tok=max_tok, tindex=ctx.tindex))
             else:
-                recent_cands_arr: List[Candidate] = []
-                for e in reversed(recent_vals):
-                    r = tok_by_entry.get(id(e))
-                    if r is not None:
-                        recent_cands_arr.append(Candidate(
-                            r[0], r[1], e.char_start, e.char_end, "recent", e.value, eidx.of(e)))
-                free_recent_arr = self._free_recent_spans(
-                    list(reversed(recent_vals)), token_offsets, eidx, utterance_text,
-                    existing=recent_cands_arr, max_tok=max_tok, tindex=ctx.tindex)
+                rec_key = ("free_recent", self.max_span_width)
+                rec_cached = ctx.cache.get(rec_key)
+                if rec_cached is None:
+                    recent_cands_arr: List[Candidate] = []
+                    for e in reversed(recent_vals):
+                        r = tok_by_entry.get(id(e))
+                        if r is not None:
+                            recent_cands_arr.append(Candidate(
+                                r[0], r[1], e.char_start, e.char_end, "recent", e.value, eidx.of(e)))
+                    free_recent_arr = self._free_recent_spans(
+                        list(reversed(recent_vals)), token_offsets, eidx, utterance_text,
+                        existing=recent_cands_arr, max_tok=max_tok, tindex=ctx.tindex)
+                    rec_cached = (recent_cands_arr, free_recent_arr)
+                    ctx.cache[rec_key] = rec_cached
+                else:
+                    recent_cands_arr, free_recent_arr = rec_cached
                 if max_cands is None:
                     remain_arr = None
                 else:
@@ -602,10 +623,19 @@ class CandidateMaskBuilder:
                     remain_arr = max(0, cap_int - len(cands) - reserved_tail)
                 _prot = getattr(self, "pack_protected", None) or set()
                 protect_starts = {ts for ts, _te in _prot} if _prot else None
-                cands.extend(self._free_utterance_spans(
-                    utterance_entries, tok_by_entry, token_offsets, eidx, utterance_text,
-                    max_tok=max_tok, cap=remain_arr, tindex=ctx.tindex,
-                    protect_starts=protect_starts))
+                utt_key = (
+                    "free_utt", self.max_span_width, remain_arr,
+                    getattr(self, "pack_fill", "head"),
+                    frozenset(protect_starts) if protect_starts else None,
+                )
+                free_utt_arr = ctx.cache.get(utt_key)
+                if free_utt_arr is None:
+                    free_utt_arr = self._free_utterance_spans(
+                        utterance_entries, tok_by_entry, token_offsets, eidx, utterance_text,
+                        max_tok=max_tok, cap=remain_arr, tindex=ctx.tindex,
+                        protect_starts=protect_starts)
+                    ctx.cache[utt_key] = free_utt_arr
+                cands.extend(free_utt_arr)
                 cands.extend(recent_cands_arr)
                 cands.extend(free_recent_arr)
 
@@ -613,16 +643,23 @@ class CandidateMaskBuilder:
             return self._pack(cands, max_cands)
 
         # --- free string (windowed utterance spans ∪ recent interiors & sub-spans) ---
-        recent_cands: List[Candidate] = []
-        for e in reversed(recent_vals):
-            r = tok_by_entry.get(id(e))
-            if r is None:
-                continue
-            recent_cands.append(Candidate(
-                r[0], r[1], e.char_start, e.char_end, "recent", e.value, eidx.of(e)))
-        free_recent = self._free_recent_spans(
-            list(reversed(recent_vals)), token_offsets, eidx, utterance_text, existing=recent_cands,
-            max_tok=max_tok, tindex=ctx.tindex)
+        rec_key = ("free_recent", self.max_span_width)
+        rec_cached = ctx.cache.get(rec_key)
+        if rec_cached is None:
+            recent_cands: List[Candidate] = []
+            for e in reversed(recent_vals):
+                r = tok_by_entry.get(id(e))
+                if r is None:
+                    continue
+                recent_cands.append(Candidate(
+                    r[0], r[1], e.char_start, e.char_end, "recent", e.value, eidx.of(e)))
+            free_recent = self._free_recent_spans(
+                list(reversed(recent_vals)), token_offsets, eidx, utterance_text, existing=recent_cands,
+                max_tok=max_tok, tindex=ctx.tindex)
+            rec_cached = (recent_cands, free_recent)
+            ctx.cache[rec_key] = rec_cached
+        else:
+            recent_cands, free_recent = rec_cached
         null_cands = self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema)
 
         # Reserve tail for structured null + a bounded recent budget so long
@@ -640,10 +677,19 @@ class CandidateMaskBuilder:
         _prot = getattr(self, "pack_protected", None) or set()
         protect_starts = {ts for ts, _te in _prot} if _prot else None
 
-        cands.extend(self._free_utterance_spans(
-            utterance_entries, tok_by_entry, token_offsets, eidx, utterance_text,
-            max_tok=max_tok, cap=remain, tindex=ctx.tindex,
-            protect_starts=protect_starts))
+        utt_key = (
+            "free_utt", self.max_span_width, remain,
+            getattr(self, "pack_fill", "head"),
+            frozenset(protect_starts) if protect_starts else None,
+        )
+        free_utt = ctx.cache.get(utt_key)
+        if free_utt is None:
+            free_utt = self._free_utterance_spans(
+                utterance_entries, tok_by_entry, token_offsets, eidx, utterance_text,
+                max_tok=max_tok, cap=remain, tindex=ctx.tindex,
+                protect_starts=protect_starts)
+            ctx.cache[utt_key] = free_utt
+        cands.extend(free_utt)
         cands.extend(recent_cands)
         cands.extend(free_recent)
         cands.extend(null_cands)
@@ -788,6 +834,7 @@ class CandidateMaskBuilder:
         recent_vals: Optional[List[Any]] = None,
         char_bounds: Optional[Tuple[int, int]] = None,
         max_tok: Optional[int] = None,
+        tindex: Optional[TokenIndex] = None,
     ) -> List[Candidate]:
         """Extract balanced ``{...}`` or ``[...]`` spans in utterance/recent without width cap."""
         out: List[Candidate] = []
@@ -795,6 +842,7 @@ class CandidateMaskBuilder:
             return out
         if max_tok is None:
             max_tok = self._effective_max_seq_len(token_offsets)
+        tindex = tindex or TokenIndex(token_offsets, max_tok)
         s_lo = char_bounds[0] if char_bounds is not None else 0
         s_hi = min(char_bounds[1], len(text)) if char_bounds is not None else len(text)
         seen: set = set()
@@ -802,7 +850,7 @@ class CandidateMaskBuilder:
             sub = text[s_lo:s_hi]
             for rs, re_ in iter_balanced_spans(sub, open_ch, close_ch):
                 cs, ce = s_lo + rs, s_lo + re_
-                r = _char_range_to_tokens(cs, ce, token_offsets, max_tok)
+                r = tindex.snap_char_range(cs, ce)
                 if r is None:
                     continue
                 key = (r[0], r[1], "utterance")
@@ -823,7 +871,7 @@ class CandidateMaskBuilder:
             e_idx = eidx.of(e)
             for rs, re_ in iter_balanced_spans(entry_slice, open_ch, close_ch):
                 cs, ce = e.char_start + rs, e.char_start + re_
-                r = _char_range_to_tokens(cs, ce, token_offsets, max_tok)
+                r = tindex.snap_char_range(cs, ce)
                 if r is None:
                     continue
                 key = (r[0], r[1], "recent")
@@ -842,6 +890,7 @@ class CandidateMaskBuilder:
         canon_prefix: str,
         char_bounds: Optional[Tuple[int, int]] = None,
         max_tok: Optional[int] = None,
+        tindex: Optional[TokenIndex] = None,
     ) -> List[Candidate]:
         """Regex matches → char ranges → (start,end) token pairs (P4)."""
         out: List[Candidate] = []
@@ -849,13 +898,14 @@ class CandidateMaskBuilder:
             return out
         if max_tok is None:
             max_tok = self._effective_max_seq_len(token_offsets)
+        tindex = tindex or TokenIndex(token_offsets, max_tok)
         s_lo = char_bounds[0] if char_bounds is not None else 0
         s_hi = min(char_bounds[1], len(text)) if char_bounds is not None else len(text)
         if s_hi <= s_lo:
             return out
         for m in regex.finditer(text, s_lo, s_hi):
             cs, ce = m.start(), m.end()
-            r = _char_range_to_tokens(cs, ce, token_offsets, max_tok)
+            r = tindex.snap_char_range(cs, ce)
             if r is None:
                 continue
             value = text[cs:ce]
@@ -872,12 +922,14 @@ class CandidateMaskBuilder:
         eidx: EntryIndex,
         existing: Optional[Sequence[Candidate]] = None,
         max_tok: Optional[int] = None,
+        tindex: Optional[TokenIndex] = None,
     ) -> List[Candidate]:
         """Regex sub-spans inside recent_context rows (e.g. numbers/dates/emails in conversation rows)."""
         out: List[Candidate] = []
-        seen = {(c.tok_start, c.tok_end, c.region) for c in (existing or ())}
+        seen = {(c.tok_start, c.tok_end) for c in (existing or ()) if c.region == "recent"}
         if max_tok is None:
             max_tok = self._effective_max_seq_len(token_offsets)
+        tindex = tindex or TokenIndex(token_offsets, max_tok)
         for e in recent_entries:
             if e.char_end <= e.char_start:
                 continue
@@ -892,10 +944,10 @@ class CandidateMaskBuilder:
             for m in regex.finditer(entry_slice):
                 cs = e.char_start + m.start()
                 ce = e.char_start + m.end()
-                r = _char_range_to_tokens(cs, ce, token_offsets, max_tok)
+                r = tindex.snap_char_range(cs, ce)
                 if r is None:
                     continue
-                key = (r[0], r[1], "recent")
+                key = (r[0], r[1])
                 if key in seen:
                     continue
                 seen.add(key)
@@ -1089,60 +1141,82 @@ class CandidateMaskBuilder:
     ) -> List[Candidate]:
         """Word-aligned sub-span candidates inside multi-word recent_context entries."""
         out: List[Candidate] = []
-        seen = {(c.tok_start, c.tok_end, c.region) for c in (existing or ())}
+        seen = {(c.tok_start, c.tok_end) for c in (existing or ()) if c.region == "recent"}
         if max_tok is None:
             max_tok = self._effective_max_seq_len(token_offsets)
         tindex = tindex or TokenIndex(token_offsets, max_tok)
+        rendered_len = len(rendered_text)
+        bad_re = _RECENT_BAD_CHARS_RE
         for e in recent_entries:
             if e.char_end <= e.char_start:
                 continue
+            has_rendered = rendered_len >= e.char_end
             entry_slice = (
                 rendered_text[e.char_start:e.char_end]
-                if len(rendered_text) >= e.char_end
+                if has_rendered
                 else str(e.value or "")
             )
             if " " not in entry_slice.strip():
                 continue
             e_idx = eidx.of(e)
             word_bounds = {e.char_start + b for b in _word_boundaries(entry_slice)}
-            # Only the tokens overlapping this entry's char range — the old code
-            # enumerated every token of the row once per entry (O(E·n)); the
-            # bisect window makes it O(span). The overlap predicate is identical
-            # (``tce > char_start and tcs < char_end``), so the pairs are the same.
             lo, hi = tindex.window(e.char_start, e.char_end, max_tok)
             in_toks = [
                 (i, (max(token_offsets[i][0], e.char_start), min(token_offsets[i][1], e.char_end)))
                 for i in range(lo, hi)
                 if max(token_offsets[i][0], e.char_start) < min(token_offsets[i][1], e.char_end)
             ]
+            if not in_toks:
+                continue
             tok_map = dict(in_toks)
-            starts = [i for i, (tcs, tce) in in_toks if tcs in word_bounds or tcs == e.char_start]
+            # Precompute which individual tokens contain disallowed JSON chars:
+            # any span [i, j] crossing a bad token can never be valid, so the
+            # inner j loop can break immediately upon hitting one.
+            bad_tok: set = set()
+            for idx_t, (tcs_t, tce_t) in in_toks:
+                seg = (
+                    rendered_text[tcs_t:tce_t]
+                    if has_rendered
+                    else entry_slice[tcs_t - e.char_start:tce_t - e.char_start]
+                )
+                if bad_re.search(seg):
+                    bad_tok.add(idx_t)
+            starts = [
+                i for i, (tcs, _tce) in in_toks
+                if i not in bad_tok and (tcs in word_bounds or tcs == e.char_start)
+            ]
             # O(n·W) bounded-window scan (mirror of _free_utterance_spans)
+            w_max = self.max_span_width
+            e_end = e.char_end
+            e_start = e.char_start
             for i in starts:
-                tcs_i, _ = tok_map[i]
-                for j in range(i, min(i + self.max_span_width, max_tok)):
-                    if j not in tok_map:
+                tcs_i = tok_map[i][0]
+                j_hi = min(i + w_max, max_tok)
+                for j in range(i, j_hi):
+                    if j in bad_tok:
+                        break
+                    span_j = tok_map.get(j)
+                    if span_j is None:
                         continue
-                    tce_j = tok_map[j][1]
-                    if tce_j in word_bounds or tce_j == e.char_end:
-                        key = (i, j, "recent")
+                    tce_j = span_j[1]
+                    if tce_j in word_bounds or tce_j == e_end:
+                        key = (i, j)
                         if key in seen:
                             continue
-                        cs_i, ce_j = tcs_i, tce_j
-                        if len(rendered_text) >= ce_j:
-                            while cs_i < ce_j and rendered_text[cs_i].isspace():
-                                cs_i += 1
-                            while ce_j > cs_i and rendered_text[ce_j - 1].isspace():
-                                ce_j -= 1
-                            sub_val = rendered_text[cs_i:ce_j]
+                        if has_rendered:
+                            raw_sub = rendered_text[tcs_i:tce_j]
+                            sub_val = raw_sub.strip()
+                            if not sub_val:
+                                continue
+                            lead = len(raw_sub) - len(raw_sub.lstrip())
+                            cs_i = tcs_i + lead
+                            ce_j = cs_i + len(sub_val)
                         else:
-                            sub_val = entry_slice[cs_i - e.char_start:ce_j - e.char_start].strip()
-                        if not sub_val:
-                            continue
-                        # Skip JSON structural fragments (e.g. 'jazz\"}}', 'cuisine\": \"')
-                        # that leak from serialized tool-call history in <|recent|>.
-                        if any(ch in sub_val for ch in ('"', "{", "}", "[", "]", "\\")):
-                            continue
+                            raw_sub = entry_slice[tcs_i - e_start:tce_j - e_start]
+                            sub_val = raw_sub.strip()
+                            if not sub_val:
+                                continue
+                            cs_i, ce_j = tcs_i, tce_j
                         seen.add(key)
                         out.append(Candidate(
                             i, j, cs_i, ce_j, "recent", sub_val, e_idx))
@@ -1187,10 +1261,8 @@ class CandidateMaskBuilder:
 def _word_boundaries(text: str) -> set:
     """Char offsets at word / non-word transitions in ``text`` (consistent with ReverseAligner)."""
     bounds = {0, len(text)}
-    for i, ch in enumerate(text):
-        if not (ch.isalnum() or ch == "_"):
-            bounds.add(i)
-            bounds.add(i + 1)
+    for m in _NON_WORD_RUN_RE.finditer(text):
+        bounds.update(range(m.start(), m.end() + 1))
     return bounds
 
 
