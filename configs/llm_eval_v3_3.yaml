@@ -36,11 +36,12 @@ models:
     api_key_env: API_KEY
     enabled: false
 
-  - slug: gpt-4o-mini
-    model: gpt-4o-mini
-    base_url_env: OPENAI_BASE_URL
-    api_key_env: OPENAI_API_KEY
-    enabled: false
+  - slug: qwen3.8-flash
+    model_env: BASE_LLM_MODEL
+    model: qwen3.8-flash
+    base_url_env: BASE_URL
+    api_key_env: API_KEY
+    enabled: true
 
   - slug: local-vllm
     model: local-model
