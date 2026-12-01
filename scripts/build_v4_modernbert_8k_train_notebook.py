@@ -47,7 +47,7 @@ CELLS: List[Dict[str, Any]] = [
 
 Apples-to-apples comparison notebook against `spancall_v4_ultrabert_32k_train.ipynb`:
 1. **Backbone Compatibility & 1K–8K Scaling Probe:** Verifies `answerdotai/ModernBERT-large` (395M, native 8,192 window, `sdpa` / `flash_attention_2`, `bf16`) latency, VRAM, and gradient flow across `1024, 2048, 4096, 8192`.
-2. **Native HF Multi-Turn Data Mix (`convoicon/spancall`, config `v4`, `seed=42`):** Pulls pre-aligned `hermes_agent_traces` (`kimi` + `glm-5.1`) + `hermes` + `xlam` natively via `datasets.load_dataset` (Parquet/Arrow, no local JSONL prep), subsampling `train` to `DATA_FRACTION` (default `0.2` for testing).
+2. **Native HF Multi-Turn Data Mix (`convoicon/spancall`, config `v4`, `seed=42`):** Pulls pre-aligned `hermes_agent_traces` (`kimi` + `glm-5.1`) + `hermes` + `xlam` natively via `datasets.load_dataset` (Parquet/Arrow, no local JSONL prep), subsampling `train` to `DATA_FRACTION` (default `0.05` for ~12 GB VRAM fast runs).
 3. **8K Tensorization:** Packs 3–12 candidate tools + up to 6,144 tokens of `<|ctx_recent|>` with `include_abstain=True` and reports `p50 / p95 / max` sequence lengths and truncation counts.
 4. **Training (`LeanTrainer`):** Trains `ModernBERT-large` @ 8K in `bf16` with macro-averaged dev early stopping (`dev_hermes_agent_traces`, `dev_hermes`, `dev_xlam`).
 5. **Agentic Verification & Hub Export:** Persists `resolve_config.json`, runs the 16-task extended τ-bench suite (`llm_only`, `router_schema`, `prefetch_router`, `shadow`), and optionally pushes to `convoicon/spancall-lean-v4-modernbert-8k`."""
@@ -56,6 +56,7 @@ Apples-to-apples comparison notebook against `spancall_v4_ultrabert_32k_train.ip
     _code(
         """import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"  # Set before any transformers import to prevent fork contention
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")  # Avoid fragmentation on variable-length batches
 import subprocess
 import sys
 from pathlib import Path
@@ -63,8 +64,9 @@ from pathlib import Path
 GIT_REPO_URL = "https://github.com/eleluong/spancall.git"
 GIT_BRANCH   = "main"
 
-# Set True on Ampere+ CUDA (A100/L4/H100) for FlashAttention-2 unpadding.
-INSTALL_FLASH_ATTN = False
+# Try installing prebuilt FlashAttention-2 wheel on Ampere+ CUDA (A100/L4/H100) for ModernBERT unpadding.
+# Uses --only-binary=:all: so it never stalls compiling from source; falls back cleanly to SDPA if no wheel matches.
+INSTALL_FLASH_ATTN = True
 
 cwd = Path.cwd().resolve()
 if (cwd / "spancall" / "__init__.py").is_file():
@@ -93,10 +95,15 @@ subprocess.check_call([
     "transformers>=5.20", "datasets", "huggingface_hub", "tqdm", "openai",
 ])
 if INSTALL_FLASH_ATTN:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "flash-attn", "--no-build-isolation"])
+    _fa = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", "flash-attn"], check=False)
+    if _fa.returncode != 0:
+        print("flash-attn prebuilt wheel unavailable for this torch/CUDA build; falling back to SDPA")
 
 import torch
 import transformers
+if torch.cuda.is_available():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
 print("Device:", "cuda" if torch.cuda.is_available() else "cpu")
 if torch.cuda.is_available():
     print("GPU:", torch.cuda.get_device_name(0), "VRAM:", round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 1), "GB")
@@ -112,28 +119,30 @@ TRUST_REMOTE_CODE    = False
 MAX_SEQ_LEN          = 8192      # Native ModernBERT-large window
 CONTEXT_BUDGET_TOK   = 6144
 ATTN_IMPLEMENTATION  = "auto"    # "auto" | "flash_attention_2" | "sdpa" | "eager"
-TORCH_DTYPE          = "bf16"    # "bf16" | "fp16" | "fp32"
+TORCH_DTYPE          = "bf16" if (torch.cuda.is_available() and getattr(torch.cuda, "is_bf16_supported", lambda: False)()) else ("fp16" if torch.cuda.is_available() else "fp32")
 PACK_TOOLS           = 12
 MAX_SPAN_WIDTH       = 16
 MAX_CANDS            = 1024
 MAX_DEV_ROWS         = 2000      # Per-source cap on dev rows to keep tensorization & eval fast
 
-# --- Data & Training Knobs (matched to UltraBERT-380M v4 notebook) ---
+# --- Data & Training Knobs (0.05 data fraction, tuned for ~12 GB VRAM) ---
 HF_DATASET_ID        = "convoicon/spancall"
 HF_DATASET_CONFIG    = "v4"
 DATA_SOURCES         = ["hermes_agent_traces", "hermes", "xlam"]
-DATA_FRACTION        = 0.2       # Fraction of each source's train split to tensorize & train on (1.0 = full)
+DATA_FRACTION        = 0.05      # 5% of each source's train split (~14.5K raw / ~10.6K tensorized rows)
+SOURCE_FRACTIONS     = {}        # Optional per-source overrides; empty = use DATA_FRACTION (0.05) for all sources
 NUM_WORKERS          = min(8, os.cpu_count() or 2)  # Match actual CPU cores to avoid oversubscription on 2-core Colab
 NUM_EPOCHS           = 3
-MICRO_BATCH_SIZE     = 16
-EFFECTIVE_BATCH      = 128
-MAX_TOKENS_PER_BATCH = 8192
-GRAD_CHECKPOINTING   = True      # Cuts activation VRAM ~3-4x for 8K long-context training
+MICRO_BATCH_SIZE     = 16        # Lets short xlam/hermes rows (~1K tok) fill the 16K token budget
+EFFECTIVE_BATCH      = 128       # accum = 128 / 16 = 8
+MAX_TOKENS_PER_BATCH = 16384     # ~10-11 GB peak VRAM with GRAD_CHECKPOINTING=True (drop to 12288 if tight on 12 GB)
+GRAD_CHECKPOINTING   = True      # Required for 8K context in ~12 GB VRAM (~0.30 MB/tok vs ~1.37 MB/tok)
 SEED                 = 42
 
 # --- Output & Optional HF Hub Push ---
 EXPERIMENT_NAME      = "spancall_v4_modernbert_8k"
-TENSOR_DIR           = str(PROJECT_ROOT / "data" / f"tensorized_v4_modernbert_8k_f{int(round(DATA_FRACTION * 100))}")
+_traces_pct          = int(round(SOURCE_FRACTIONS.get("hermes_agent_traces", DATA_FRACTION) * 100))
+TENSOR_DIR           = str(PROJECT_ROOT / "data" / f"tensorized_v4_modernbert_8k_f{int(round(DATA_FRACTION * 100))}_t{_traces_pct}")
 RESULTS_DIR          = str(PROJECT_ROOT / "results" / "v4_modernbert_8k")
 HF_REPO_ID           = "convoicon/spancall-lean-v4-modernbert-8k"
 HF_PUSH_PRIVATE      = True
@@ -201,8 +210,9 @@ for src in DATA_SOURCES:
     ds_tr = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=f"{src}_train")
     ds_dv = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=f"{src}_dev")
     full_tr_n = len(ds_tr)
-    if 0.0 < DATA_FRACTION < 1.0 and full_tr_n > 0:
-        k = max(1, int(round(full_tr_n * DATA_FRACTION)))
+    src_frac = float(SOURCE_FRACTIONS.get(src, DATA_FRACTION))
+    if 0.0 < src_frac < 1.0 and full_tr_n > 0:
+        k = max(1, int(round(full_tr_n * src_frac)))
         rng = random.Random(SEED)
         idxs = sorted(rng.sample(range(full_tr_n), k))
         ds_tr = ds_tr.select(idxs)
@@ -211,7 +221,7 @@ for src in DATA_SOURCES:
     train_datasets[src] = ds_tr
     dev_datasets[src] = ds_dv
     print(
-        f"Source {src:<20}: train={len(ds_tr):6d}/{full_tr_n:6d} (frac={DATA_FRACTION}) | "
+        f"Source {src:<20}: train={len(ds_tr):6d}/{full_tr_n:6d} (frac={src_frac}) | "
         f"dev={len(ds_dv):5d}"
     )
 """

@@ -10,7 +10,7 @@ experiment:
   output_dir: "results/v4_modernbert_8k"
 
 data:
-  fraction: 0.2
+  fraction: 0.05
   pack_tools: 12
   max_calls: 1
   call_min_prob: 0.25
@@ -97,7 +97,7 @@ optimization:
 
 training:
   gradient_accumulation_steps: 8
-  gradient_checkpointing: false
+  gradient_checkpointing: true
 
 calibration:
   target_precision: 0.95
