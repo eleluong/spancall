@@ -374,6 +374,7 @@ class CandidateMaskBuilder:
         utterance_text: str,
         ctx: Optional["_RowCtx"] = None,
         max_cands: Optional[int] = None,
+        lightweight: bool = False,
     ) -> Dict[str, Any]:
         """Construct the candidate set A_k for one parameter.
 
@@ -458,7 +459,7 @@ class CandidateMaskBuilder:
                 cands.append(Candidate(
                     r[0], r[1], e.char_start, e.char_end, "bool", str(e.value).lower(), eidx.of(e)))
             cands.extend(self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema))
-            return self._pack(cands, max_cands)
+            return self._pack(cands, max_cands, lightweight=lightweight)
 
         # --- enum (R9: strict membership) ------------------------------------
         if enum_vals is not None and ptype in ("string", "integer", "number"):
@@ -471,7 +472,7 @@ class CandidateMaskBuilder:
                 cands.append(Candidate(
                     r[0], r[1], e.char_start, e.char_end, "enum", e.value, eidx.of(e)))
             cands.extend(self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema))
-            return self._pack(cands, max_cands)
+            return self._pack(cands, max_cands, lightweight=lightweight)
 
         # --- date / datetime -------------------------------------------------
         if ptype in ("date", "datetime", "time"):
@@ -495,7 +496,7 @@ class CandidateMaskBuilder:
                 _DATE_RE, recent_vals, utterance_text, token_offsets, eidx,
                 existing=cands, max_tok=max_tok, tindex=ctx.tindex))
             cands.extend(self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema))
-            return self._pack(cands, max_cands)
+            return self._pack(cands, max_cands, lightweight=lightweight)
 
         # --- numeric ---------------------------------------------------------
         if ptype in ("integer", "number"):
@@ -515,7 +516,7 @@ class CandidateMaskBuilder:
                 _NUMERIC_RE, recent_vals, utterance_text, token_offsets, eidx,
                 existing=cands, max_tok=max_tok, tindex=ctx.tindex))
             cands.extend(self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema))
-            return self._pack(cands, max_cands)
+            return self._pack(cands, max_cands, lightweight=lightweight)
 
         # --- format params (email/url/phone/id) ------------------------------
         if ptype in ("email", "url", "phone", "id", "identifier", "uuid"):
@@ -535,7 +536,7 @@ class CandidateMaskBuilder:
                 regex, recent_vals, utterance_text, token_offsets, eidx,
                 existing=cands, max_tok=max_tok, tindex=ctx.tindex))
             cands.extend(self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema))
-            return self._pack(cands, max_cands)
+            return self._pack(cands, max_cands, lightweight=lightweight)
 
         # --- object (balanced {...} literals in utterance/recent) ------------
         if ptype == "object":
@@ -545,7 +546,7 @@ class CandidateMaskBuilder:
                 tindex=ctx.tindex,
             ))
             cands.extend(self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema))
-            return self._pack(cands, max_cands)
+            return self._pack(cands, max_cands, lightweight=lightweight)
 
         # --- array (dual-mode: whole-list [...] + items_type element spans) --
         if ptype == "array":
@@ -598,7 +599,14 @@ class CandidateMaskBuilder:
                     _DATE_RE, recent_vals, utterance_text, token_offsets, eidx,
                     existing=cands, max_tok=max_tok, tindex=ctx.tindex))
             else:
-                rec_key = ("free_recent", self.max_span_width)
+                _prot = getattr(self, "pack_protected", None) or set()
+                protect_starts = {ts for ts, _te in _prot} if _prot else None
+                rec_cap = max(int(max_cands) // 4, 32) if max_cands is not None else None
+                rec_key = (
+                    "free_recent", self.max_span_width, rec_cap,
+                    getattr(self, "pack_fill", "head"),
+                    frozenset(protect_starts) if protect_starts else None,
+                )
                 rec_cached = ctx.cache.get(rec_key)
                 if rec_cached is None:
                     recent_cands_arr: List[Candidate] = []
@@ -609,7 +617,8 @@ class CandidateMaskBuilder:
                                 r[0], r[1], e.char_start, e.char_end, "recent", e.value, eidx.of(e)))
                     free_recent_arr = self._free_recent_spans(
                         list(reversed(recent_vals)), token_offsets, eidx, utterance_text,
-                        existing=recent_cands_arr, max_tok=max_tok, tindex=ctx.tindex)
+                        existing=recent_cands_arr, max_tok=max_tok, tindex=ctx.tindex,
+                        cap=rec_cap, protect_starts=protect_starts)
                     rec_cached = (recent_cands_arr, free_recent_arr)
                     ctx.cache[rec_key] = rec_cached
                 else:
@@ -621,8 +630,6 @@ class CandidateMaskBuilder:
                     recent_budget = min(len(recent_cands_arr) + len(free_recent_arr), max(cap_int // 4, 32))
                     reserved_tail = len(null_cands) + recent_budget + len(bracket_cands)
                     remain_arr = max(0, cap_int - len(cands) - reserved_tail)
-                _prot = getattr(self, "pack_protected", None) or set()
-                protect_starts = {ts for ts, _te in _prot} if _prot else None
                 utt_key = (
                     "free_utt", self.max_span_width, remain_arr,
                     getattr(self, "pack_fill", "head"),
@@ -640,10 +647,17 @@ class CandidateMaskBuilder:
                 cands.extend(free_recent_arr)
 
             cands.extend(null_cands)
-            return self._pack(cands, max_cands)
+            return self._pack(cands, max_cands, lightweight=lightweight)
 
         # --- free string (windowed utterance spans ∪ recent interiors & sub-spans) ---
-        rec_key = ("free_recent", self.max_span_width)
+        _prot = getattr(self, "pack_protected", None) or set()
+        protect_starts = {ts for ts, _te in _prot} if _prot else None
+        rec_cap = max(int(max_cands) // 4, 32) if max_cands is not None else None
+        rec_key = (
+            "free_recent", self.max_span_width, rec_cap,
+            getattr(self, "pack_fill", "head"),
+            frozenset(protect_starts) if protect_starts else None,
+        )
         rec_cached = ctx.cache.get(rec_key)
         if rec_cached is None:
             recent_cands: List[Candidate] = []
@@ -655,15 +669,13 @@ class CandidateMaskBuilder:
                     r[0], r[1], e.char_start, e.char_end, "recent", e.value, eidx.of(e)))
             free_recent = self._free_recent_spans(
                 list(reversed(recent_vals)), token_offsets, eidx, utterance_text, existing=recent_cands,
-                max_tok=max_tok, tindex=ctx.tindex)
+                max_tok=max_tok, tindex=ctx.tindex, cap=rec_cap, protect_starts=protect_starts)
             rec_cached = (recent_cands, free_recent)
             ctx.cache[rec_key] = rec_cached
         else:
             recent_cands, free_recent = rec_cached
         null_cands = self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema)
 
-        # Reserve tail for structured null + a bounded recent budget so long
-        # <|recent|> blocks never starve <|utt|> spans out of max_cands.
         if max_cands is None:
             remain = None
         else:
@@ -671,11 +683,6 @@ class CandidateMaskBuilder:
             recent_budget = min(len(recent_cands) + len(free_recent), max(cap_int // 4, 32))
             reserved_tail = len(null_cands) + recent_budget
             remain = max(0, cap_int - len(cands) - reserved_tail)
-        # Protected start tokens must survive the GENERATION-time cap. ``_pack``
-        # only sees what this generator emits, so protecting downstream alone
-        # cannot rescue a span that was never materialised (T2/T4 hole).
-        _prot = getattr(self, "pack_protected", None) or set()
-        protect_starts = {ts for ts, _te in _prot} if _prot else None
 
         utt_key = (
             "free_utt", self.max_span_width, remain,
@@ -693,13 +700,18 @@ class CandidateMaskBuilder:
         cands.extend(recent_cands)
         cands.extend(free_recent)
         cands.extend(null_cands)
-        return self._pack(cands, max_cands)
+        return self._pack(cands, max_cands, lightweight=lightweight)
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
-    def _pack(self, cands: List[Candidate], max_cands: Optional[int] = None) -> Dict[str, Any]:
+    def _pack(
+        self,
+        cands: List[Candidate],
+        max_cands: Optional[int] = None,
+        lightweight: bool = False,
+    ) -> Dict[str, Any]:
         """Clamp the candidate set to ``max_cands`` under a retention policy.
 
         ``max_cands`` is re-applied here as the single authoritative clamp, but
@@ -784,6 +796,12 @@ class CandidateMaskBuilder:
             # head-first list out of the function, exactly the layout T4 exists
             # to prevent.
             cands = sorted(ordered, key=lambda c: (c.tok_start, c.tok_end))
+        if lightweight:
+            return {
+                "candidates": cands,
+                "max_span_width": self.max_span_width,
+                "num_candidates": len(cands),
+            }
         # window for the legacy start_ok/end_ok convenience masks: the largest
         # token index among all candidates (never a hardcoded 512).
         seq_len = max((c.tok_end for c in cands), default=-1) + 1
@@ -1043,49 +1061,68 @@ class CandidateMaskBuilder:
         # in its features. Measured on hermes_eval: parity 0.0772 under the
         # reported-stratified-but-actually-head policy vs 0.2175 when the stride
         # is genuinely applied at a 512 cap.
-        seen: Dict[Tuple[int, int], None] = {}
         prot_pairs: List[Tuple[int, int]] = []
         other_pairs: List[Tuple[int, int]] = []
+        valid_ends = {j for j, (_tcs, tce) in in_toks if tce in word_bounds or tce == u_end}
+        w_max = self.max_span_width
 
-        def _add(i: int, j: int) -> None:
-            if (i, j) in seen:
-                return
-            seen[(i, j)] = None
-            (prot_pairs if i in prot else other_pairs).append((i, j))
+        # When stratified-capping a very long utterance (thousands of starts),
+        # stride non-protected starts before the inner W=16 loop so we don't
+        # allocate 50k+ pairs only to discard 98% of them in _retain_pairs.
+        fill = str(getattr(self, "pack_fill", "head") or "head").lower()
+        if cap is not None and fill == "stratified" and len(starts) > cap:
+            prot_s = [i for i in starts if i in prot]
+            other_s = [i for i in starts if i not in prot]
+            stride_s = len(other_s) / float(cap)
+            enum_starts = prot_s + [other_s[min(int(k * stride_s), len(other_s) - 1)] for k in range(cap)]
+        else:
+            enum_starts = starts
 
-        # O(n·W) instead of O(n²): a candidate end j only counts within
-        # max_span_width of the start i, so scan the bounded window [i, i+W).
-        # in_toks is a contiguous subset of token indices — dict lookup is O(1).
-        for i in starts:
-            for j in range(i, min(i + self.max_span_width, max_tok)):
-                if j not in tok_map:
-                    continue
-                if tok_map[j][1] in word_bounds or tok_map[j][1] == u_end:
-                    _add(i, j)
-        # Whole-token spans that do not begin on a word boundary. Previously a
-        # separate pass gated on leftover budget; folding it into the enumeration
-        # keeps the pair universe independent of the cap, which is precisely what
-        # a retention policy needs in order to be a *policy* rather than a stop.
-        for i in tok_map:
-            _add(i, i)
+        emitted_single: set = set()
+        for i in enum_starts:
+            target_list = prot_pairs if i in prot else other_pairs
+            j_hi = min(i + w_max, max_tok)
+            for j in range(i, j_hi):
+                if j in valid_ends:
+                    target_list.append((i, j))
+                    if j == i:
+                        emitted_single.add(i)
+
+        # Whole-token spans not already emitted above.
+        if cap is not None and fill == "stratified" and len(in_toks) > cap:
+            # Keep all protected single-token spans + strided non-protected singles.
+            for i in prot:
+                if i in tok_map and i not in emitted_single:
+                    prot_pairs.append((i, i))
+            n_t = len(in_toks)
+            stride_t = n_t / float(cap)
+            for k in range(cap):
+                i = in_toks[min(int(k * stride_t), n_t - 1)][0]
+                if i not in emitted_single and i not in prot:
+                    other_pairs.append((i, i))
+        else:
+            for i in tok_map:
+                if i not in emitted_single:
+                    (prot_pairs if i in prot else other_pairs).append((i, i))
 
         all_pairs = prot_pairs + other_pairs
         # ---- apply the retention policy, then materialise ---------------------
         selected = self._retain_pairs(all_pairs, cap, len(prot_pairs))
         cands: List[Candidate] = []
+        utt_len = len(utterance_text)
         for i, j in selected:
             tcs_i = tok_map[i][0]
             tce_j = tok_map[j][1]
             cs_i, ce_j = tcs_i, tce_j
             cval: Optional[str] = None
-            if len(utterance_text) >= ce_j:
-                while cs_i < ce_j and utterance_text[cs_i].isspace():
-                    cs_i += 1
-                while ce_j > cs_i and utterance_text[ce_j - 1].isspace():
-                    ce_j -= 1
-                if cs_i >= ce_j:
+            if utt_len >= ce_j:
+                raw_sub = utterance_text[tcs_i:tce_j]
+                cval = raw_sub.strip()
+                if not cval:
                     continue
-                cval = utterance_text[cs_i:ce_j]
+                lead = len(raw_sub) - len(raw_sub.lstrip())
+                cs_i = tcs_i + lead
+                ce_j = cs_i + len(cval)
             cands.append(Candidate(
                 i, j, cs_i, ce_j, "utterance", cval, eidx.for_char(cs_i)))
         # Document order is a hard contract, not an incidental property: the
@@ -1138,15 +1175,27 @@ class CandidateMaskBuilder:
         existing: Optional[Sequence[Candidate]] = None,
         max_tok: Optional[int] = None,
         tindex: Optional[TokenIndex] = None,
+        cap: Optional[int] = None,
+        protect_starts: Optional[set] = None,
     ) -> List[Candidate]:
         """Word-aligned sub-span candidates inside multi-word recent_context entries."""
-        out: List[Candidate] = []
+        if not recent_entries or cap == 0:
+            return []
         seen = {(c.tok_start, c.tok_end) for c in (existing or ()) if c.region == "recent"}
         if max_tok is None:
             max_tok = self._effective_max_seq_len(token_offsets)
         tindex = tindex or TokenIndex(token_offsets, max_tok)
         rendered_len = len(rendered_text)
         bad_re = _RECENT_BAD_CHARS_RE
+        prot = set(protect_starts or ())
+
+        # Phase 1: enumerate lightweight pair tuples without allocating Candidate
+        # dataclasses or slicing strings yet (when cap is set, only <= cap pairs
+        # are ever materialised).
+        prot_tuples: List[Tuple[int, int, int, int, int, int, bool, str]] = []
+        other_tuples: List[Tuple[int, int, int, int, int, int, bool, str]] = []
+        w_max = self.max_span_width
+
         for e in recent_entries:
             if e.char_end <= e.char_start:
                 continue
@@ -1169,9 +1218,6 @@ class CandidateMaskBuilder:
             if not in_toks:
                 continue
             tok_map = dict(in_toks)
-            # Precompute which individual tokens contain disallowed JSON chars:
-            # any span [i, j] crossing a bad token can never be valid, so the
-            # inner j loop can break immediately upon hitting one.
             bad_tok: set = set()
             for idx_t, (tcs_t, tce_t) in in_toks:
                 seg = (
@@ -1185,12 +1231,15 @@ class CandidateMaskBuilder:
                 i for i, (tcs, _tce) in in_toks
                 if i not in bad_tok and (tcs in word_bounds or tcs == e.char_start)
             ]
-            # O(n·W) bounded-window scan (mirror of _free_utterance_spans)
-            w_max = self.max_span_width
+            if prot:
+                extra = [i for i in prot if i in tok_map and i not in bad_tok]
+                if extra:
+                    starts = sorted(set(starts) | set(extra))
             e_end = e.char_end
             e_start = e.char_start
             for i in starts:
                 tcs_i = tok_map[i][0]
+                is_prot = i in prot
                 j_hi = min(i + w_max, max_tok)
                 for j in range(i, j_hi):
                     if j in bad_tok:
@@ -1203,23 +1252,49 @@ class CandidateMaskBuilder:
                         key = (i, j)
                         if key in seen:
                             continue
-                        if has_rendered:
-                            raw_sub = rendered_text[tcs_i:tce_j]
-                            sub_val = raw_sub.strip()
-                            if not sub_val:
-                                continue
-                            lead = len(raw_sub) - len(raw_sub.lstrip())
-                            cs_i = tcs_i + lead
-                            ce_j = cs_i + len(sub_val)
-                        else:
-                            raw_sub = entry_slice[tcs_i - e_start:tce_j - e_start]
-                            sub_val = raw_sub.strip()
-                            if not sub_val:
-                                continue
-                            cs_i, ce_j = tcs_i, tce_j
                         seen.add(key)
-                        out.append(Candidate(
-                            i, j, cs_i, ce_j, "recent", sub_val, e_idx))
+                        item = (i, j, e_idx, tcs_i, tce_j, e_start, has_rendered, "" if has_rendered else entry_slice)
+                        (prot_tuples if is_prot else other_tuples).append(item)
+
+        # Phase 2: apply retention policy before materialisation
+        all_tuples = prot_tuples + other_tuples
+        if cap is not None and len(all_tuples) > cap:
+            head = prot_tuples
+            pool = other_tuples
+            rem = max(0, int(cap) - len(head))
+            if rem <= 0:
+                selected_tuples = head
+            elif len(pool) <= rem:
+                selected_tuples = head + pool
+            else:
+                fill = str(getattr(self, "pack_fill", "head") or "head").lower()
+                if fill != "stratified":
+                    selected_tuples = head + pool[:rem]
+                else:
+                    n = len(pool)
+                    stride = n / float(rem)
+                    selected_tuples = head + [pool[min(int(k * stride), n - 1)] for k in range(rem)]
+        else:
+            selected_tuples = all_tuples
+
+        # Phase 3: materialise Candidate objects only for surviving pairs
+        out: List[Candidate] = []
+        for i, j, e_idx, tcs_i, tce_j, e_start, has_rendered, entry_slice in selected_tuples:
+            if has_rendered:
+                raw_sub = rendered_text[tcs_i:tce_j]
+                sub_val = raw_sub.strip()
+                if not sub_val:
+                    continue
+                lead = len(raw_sub) - len(raw_sub.lstrip())
+                cs_i = tcs_i + lead
+                ce_j = cs_i + len(sub_val)
+            else:
+                raw_sub = entry_slice[tcs_i - e_start:tce_j - e_start]
+                sub_val = raw_sub.strip()
+                if not sub_val:
+                    continue
+                cs_i, ce_j = tcs_i, tce_j
+            out.append(Candidate(i, j, cs_i, ce_j, "recent", sub_val, e_idx))
         return out
 
     @staticmethod

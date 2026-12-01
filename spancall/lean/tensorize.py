@@ -850,13 +850,83 @@ def tensorize_sample_lean(
             _free_str_idx_cache[has_null] = res
         return res
 
-    for spec in anchor_specs:
+    # For long sequences (> 512 tokens), pre-resolve all GT target spans in this
+    # row once so build_param_masks can cap candidate materialisation to max_cands
+    # (~1024 instead of ~60,000) while guaranteeing every positive span + nearby
+    # hard negatives survive and sharing one row-level cache across all K params.
+    use_bounded_masks = bool(len(offsets) > 512 and max_cands and row_ctx is not None)
+    row_protected: set = set()
+    if use_bounded_masks and is_stratum_f:
+        text_lower: Optional[str] = None
+        for spec in anchor_specs:
+            p_name = spec["param"].name
+            o_calls = spec["calls"]
+            p_targets: List[SpanTarget] = []
+            for ci in o_calls:
+                p_targets.extend(sample.targets_for_call(ci).get(p_name, []))
+            val_strs: List[str] = []
+            for t in p_targets:
+                if t.target_type in ("unresolved", "null_ctx"):
+                    continue
+                t_s, t_e = t.char_start, t.char_end
+                if t.utt_rel_start is not None and t.utt_rel_end is not None:
+                    res_span = resolve_utterance_span(
+                        out, int(t.utt_rel_start), int(t.utt_rel_end),
+                        expect=str(t.canonical_value) if t.canonical_value is not None else None,
+                    )
+                    if res_span is not None:
+                        t_s, t_e = res_span
+                if t_s is not None and t_e is not None and t_e > t_s:
+                    sn = row_ctx.snap_char_range(t_s, t_e)
+                    if sn is not None:
+                        row_protected.add(sn)
+                elif t.canonical_value is not None:
+                    vs = str(t.canonical_value).strip().lower()
+                    if vs:
+                        val_strs.append(vs)
+            for ci in o_calls:
+                args = call_by_index[ci].arguments or {}
+                if p_name in args and args[p_name] is not None:
+                    vs = str(args[p_name]).strip().lower()
+                    if vs and vs not in val_strs:
+                        val_strs.append(vs)
+            if val_strs:
+                if text_lower is None:
+                    text_lower = out.text.lower()
+                for vs in val_strs:
+                    pos = 0
+                    hits = 0
+                    while hits < 8:
+                        idx = text_lower.find(vs, pos)
+                        if idx < 0:
+                            break
+                        sn = row_ctx.snap_char_range(idx, idx + len(vs))
+                        if sn is not None:
+                            row_protected.add(sn)
+                        pos = idx + max(1, len(vs))
+                        hits += 1
+
+    _prev_pack_fill = getattr(mask_builder, "pack_fill", "head")
+    _prev_pack_protected = getattr(mask_builder, "pack_protected", None)
+    if use_bounded_masks:
+        mask_builder.pack_fill = "stratified"
+        mask_builder.pack_protected = row_protected if row_protected else None
+
+    try:
+      for spec in anchor_specs:
         param = spec["param"]
         owner_calls: List[int] = spec["calls"]
-        # Build unconstrained candidate set first so positive matching and null slot resolution
-        # see the complete set of candidates (fixing pre-match candidate truncation).
-        masks = mask_builder.build_param_masks(
-            param, out.entries, offsets, out.text, ctx=row_ctx, max_cands=None)
+        eff_mask_cap = max(max_cands * 2, max_cands + 64) if use_bounded_masks else None
+        try:
+            masks = mask_builder.build_param_masks(
+                param, out.entries, offsets, out.text,
+                ctx=row_ctx, max_cands=eff_mask_cap, lightweight=True,
+            )
+        except TypeError:
+            masks = mask_builder.build_param_masks(
+                param, out.entries, offsets, out.text,
+                ctx=row_ctx, max_cands=eff_mask_cap,
+            )
         cands = list(masks["candidates"])
 
         # Per-param deterministic <|null|> slot (appended last by
@@ -1114,6 +1184,11 @@ def tensorize_sample_lean(
                     if len(keep_set) >= max_cands:
                         break
                     keep_set.add(ci)
+                if len(keep_set) < max_cands:
+                    for ci in range(len(cands)):
+                        if len(keep_set) >= max_cands:
+                            break
+                        keep_set.add(ci)
             kept_indices = sorted(keep_set)
             idx_map = {old_ci: new_ci for new_ci, old_ci in enumerate(kept_indices)}
             cands = [cands[ci] for ci in kept_indices]
@@ -1128,6 +1203,10 @@ def tensorize_sample_lean(
         # batch to the widest row, and the pointer loss masks slots < 0.
         pos_cols = [ci for ci in matched_cis[:eff_max_pos]]
         pos_rows.append(pos_cols)
+    finally:
+        if use_bounded_masks:
+            mask_builder.pack_fill = _prev_pack_fill
+            mask_builder.pack_protected = _prev_pack_protected
 
     # A-1: uniform positive width. Non-array rows are capped at ``max_pos``
     # columns; array rows keep ALL element positives (they may be wider).
