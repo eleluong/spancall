@@ -1225,6 +1225,10 @@ class LeanTrainer(BaseTrainer):
             for b_idx in _pack_sorted(list(range(len(rows)))):
                 yield [rows[i] for i in b_idx]
 
+    def _steps_per_epoch(self, rows: Sequence[Dict[str, Any]], batch_size: int) -> int:
+        """Number of micro-batches this worker executes per epoch."""
+        return max(len(list(self.make_batches(rows, batch_size, shuffle=False))), 1)
+
     def run_stage(self, stage: str, data: List[Dict[str, Any]], num_epochs: int) -> Dict[str, float]:
         self.stage = stage
         rows = self.tensorize_rows(data)
@@ -1235,7 +1239,7 @@ class LeanTrainer(BaseTrainer):
         # Derived from `optimization.effective_batch_size` when set, so the micro
         # batch and the accumulation factor can never disagree.
         accum = self.accumulation_steps()
-        steps_per_epoch = max(len(list(self.make_batches(rows, bs, shuffle=False))), 1)
+        steps_per_epoch = self._steps_per_epoch(rows, bs)
         total_steps = steps_per_epoch * num_epochs
         opt_total_steps = max((total_steps + accum - 1) // accum, 1)
         opt_cfg = getattr(self.config, "optimization", None) if self.config is not None else None
@@ -1555,7 +1559,10 @@ class LeanTrainer(BaseTrainer):
             )
             if best_cp.exists():
                 try:
-                    state = torch.load(str(best_cp), map_location=self.device)
+                    # ``weights_only=True``: the checkpoint is a plain tensor
+                    # state dict, so the restricted unpickler is both sufficient
+                    # and safe (no arbitrary-code-execution on load).
+                    state = torch.load(str(best_cp), map_location="cpu", weights_only=True)
                     self.model.load_state_dict(state, strict=False)
                     restored = True
                     tqdm.write(
@@ -1571,7 +1578,7 @@ class LeanTrainer(BaseTrainer):
                     tqdm.write(f"[lean-train:{stage}] WARNING restore_best failed: {exc}")
 
         gc.collect()
-        if self.device.startswith("cuda") and torch.cuda.is_available():
+        if str(self.device).startswith("cuda") and torch.cuda.is_available():
             torch.cuda.empty_cache()
         # Close the W&B run for this stage so a multi-stage run gets one run per
         # stage instead of one giant merged plot. `finish` is safe to call when no
@@ -1742,10 +1749,16 @@ class LeanTrainer(BaseTrainer):
         return str(model_path)
 
     def load_checkpoint(self, path: str) -> None:
-        """Restore model weights from a checkpoint directory or ``.pt`` file."""
+        """Restore model weights from a checkpoint directory or ``.pt`` file.
+
+        ``weights_only=True`` because checkpoints written by
+        :meth:`save_checkpoint` are plain state dicts of tensors. It closes the
+        arbitrary-code-execution hole for checkpoints loaded from the Hub or a
+        downloaded results archive.
+        """
         p = Path(path)
         state_path = (p / "model.pt") if p.is_dir() else p
         if not state_path.exists():
             raise FileNotFoundError(f"checkpoint weights not found: {state_path}")
-        state = torch.load(state_path, map_location=self.device, weights_only=False)
+        state = torch.load(state_path, map_location=self.device, weights_only=True)
         self.model.load_state_dict(state)

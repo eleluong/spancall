@@ -33,6 +33,7 @@ from spancall.lean.tensorize import (
     has_positive_targets,
     tensorize_sample_lean,
 )
+from spancall.lean.tpu_trainer import LeanTPUTrainer, TPUBatchCollate
 from spancall.lean.trainer import LeanTrainer, build_lean_optimizer_groups
 
 __all__ = [
@@ -48,7 +49,9 @@ __all__ = [
     "has_positive_targets",
     "tensorize_sample_lean",
     "LeanBatchCollate",
+    "TPUBatchCollate",
     "LeanTrainer",
+    "LeanTPUTrainer",
     "build_lean_optimizer_groups",
     "eval_param_extraction_lean",
     "param_is_groundable",

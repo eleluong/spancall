@@ -558,7 +558,10 @@ class LeanResolver(BaseResolver):
         state_path = p / "model.pt" if p.is_dir() else p
         if not state_path.exists():
             raise FileNotFoundError(f"model weights not found: {state_path}")
-        state = torch.load(state_path, map_location="cpu", weights_only=False)
+        # ``weights_only=True``: ``model.pt`` is a plain tensor state dict (same
+        # contract as ``spancall.hub.load_resolver``), and the resolver also runs
+        # on checkpoints pulled from the Hub, which crosses a trust boundary.
+        state = torch.load(state_path, map_location="cpu", weights_only=True)
         if self.model is not None:
             self.model.load_state_dict(state, strict=False)
             self.model.eval()
