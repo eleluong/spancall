@@ -128,7 +128,7 @@ NUM_EPOCHS           = 3
 MICRO_BATCH_SIZE     = 16
 EFFECTIVE_BATCH      = 128
 MAX_TOKENS_PER_BATCH = 8192
-GRAD_CHECKPOINTING   = False     # Set True on 16GB GPUs (T4/L4) if needed
+GRAD_CHECKPOINTING   = True      # Cuts activation VRAM ~3-4x for 8K long-context training
 SEED                 = 42
 
 # --- Output & Optional HF Hub Push ---
@@ -162,6 +162,7 @@ probe_report = probe_backbone(
     seq_lens=PROBE_SEQ_LENS,
     iters=3,
     check_backward=True,
+    gradient_checkpointing=GRAD_CHECKPOINTING,
 )
 display(Markdown("### Backbone Probe Report\\n" + _format_report(probe_report)))
 import gc
@@ -265,31 +266,34 @@ def _serialize_row(row):
 
 def _tensorize_one(task):
     i, line, is_train = task
-    sample = UnifiedSample.from_dict(json.loads(line))
-    if sample.n_calls > 1:
-        return None, 0, "multi_call"
-    row = tensorize_sample_lean(
-        sample,
-        tokenizer=tok,
-        mask_builder=mask_builder,
-        max_seq_len=MAX_SEQ_LEN,
-        max_cands=MAX_CANDS,
-        tool_pool=pool,
-        pack_tools=PACK_TOOLS,
-        k_recent=64,
-        context_budget_tokens=CONTEXT_BUDGET_TOK,
-        jitter=is_train,
-        jitter_seed=(SEED + i) if is_train else SEED,
-        jitter_min_tools=3,
-        include_abstain=True,
-    )
-    if row is None:
-        return None, 0, "tensorize_none"
-    if is_train and not has_positive_targets(row) and not bool(row.get("is_abstain", 0)):
-        return None, 0, "no_positive_targets"
-    inp = row.get("input_ids")
-    n_tok = int(inp.numel()) if hasattr(inp, "numel") else len(inp or [])
-    return json.dumps(_serialize_row(row), ensure_ascii=False), n_tok, None
+    try:
+        sample = UnifiedSample.from_dict(json.loads(line))
+        if sample.n_calls > 1:
+            return None, 0, "multi_call"
+        row = tensorize_sample_lean(
+            sample,
+            tokenizer=tok,
+            mask_builder=mask_builder,
+            max_seq_len=MAX_SEQ_LEN,
+            max_cands=MAX_CANDS,
+            tool_pool=pool,
+            pack_tools=PACK_TOOLS,
+            k_recent=64,
+            context_budget_tokens=CONTEXT_BUDGET_TOK,
+            jitter=is_train,
+            jitter_seed=(SEED + i) if is_train else SEED,
+            jitter_min_tools=3,
+            include_abstain=True,
+        )
+        if row is None:
+            return None, 0, "tensorize_none"
+        if is_train and not has_positive_targets(row) and not bool(row.get("is_abstain", 0)):
+            return None, 0, "no_positive_targets"
+        inp = row.get("input_ids")
+        n_tok = int(inp.numel()) if hasattr(inp, "numel") else len(inp or [])
+        return json.dumps(_serialize_row(row), ensure_ascii=False), n_tok, None
+    except Exception as exc:
+        return None, 0, f"err:{type(exc).__name__}"
 
 
 def _tensorize_chunk(chunk_task):

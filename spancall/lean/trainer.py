@@ -542,9 +542,12 @@ class LeanTrainer(BaseTrainer):
         if enable is None:
             return
         try:
-            enable(use_reentrant=False)
+            enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         except TypeError:
-            enable()
+            try:
+                enable(use_reentrant=False)
+            except TypeError:
+                enable()
         cfg = getattr(backbone, "config", None)
         if cfg is not None and hasattr(cfg, "use_cache"):
             cfg.use_cache = False

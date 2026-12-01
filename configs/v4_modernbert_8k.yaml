@@ -97,6 +97,7 @@ optimization:
 
 training:
   gradient_accumulation_steps: 8
+  gradient_checkpointing: true
 
 calibration:
   target_precision: 0.95

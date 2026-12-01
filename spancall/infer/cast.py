@@ -383,7 +383,12 @@ class StrictTypeCaster(BaseTypeCaster):
             if isinstance(parsed, list):
                 if any(isinstance(el, (list, dict)) for el in parsed):
                     return True, parsed
-                items_type = (ps.items_type or "string").lower()
+                raw_it = ps.items_type
+                if isinstance(raw_it, (list, tuple)):
+                    non_null = [str(x).strip().lower() for x in raw_it if x is not None and str(x).strip().lower() != "null"]
+                    items_type = non_null[0] if non_null else "string"
+                else:
+                    items_type = str(raw_it or "string").strip().lower()
                 item_schema = replace(ps, param_type=items_type)
                 out_lit: List[Any] = []
                 lit_ok = True
@@ -405,7 +410,12 @@ class StrictTypeCaster(BaseTypeCaster):
         parts = [p.strip("'\" \t\r\n") for p in parts if p.strip()]
         if not parts:
             return False, None
-        items_type = (ps.items_type or "string").lower()
+        raw_it = ps.items_type
+        if isinstance(raw_it, (list, tuple)):
+            non_null = [str(x).strip().lower() for x in raw_it if x is not None and str(x).strip().lower() != "null"]
+            items_type = non_null[0] if non_null else "string"
+        else:
+            items_type = str(raw_it or "string").strip().lower()
         item_schema = replace(ps, param_type=items_type)
         out: List[Any] = []
         for part in parts:

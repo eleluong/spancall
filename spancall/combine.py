@@ -138,7 +138,7 @@ def _coerce_tool(t: ToolLike) -> ToolDefinition:
                     required=name in required,
                     enum=list(spec["enum"]) if spec.get("enum") is not None else None,
                     default=spec.get("default"),
-                    items_type=items.get("type") if isinstance(items, Mapping) else None,
+                    items_type=_json_type(items) if isinstance(items, Mapping) and "type" in items else None,
                 )
             )
     else:  # SpanCall-native list of param dicts

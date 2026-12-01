@@ -67,6 +67,7 @@ def probe_backbone(
     seq_lens: Sequence[int] = (1024, 4096, 8192, 16384, 32768),
     iters: int = 5,
     check_backward: bool = True,
+    gradient_checkpointing: bool = False,
 ) -> Dict[str, Any]:
     import torch
     from transformers import AutoTokenizer
@@ -104,6 +105,16 @@ def probe_backbone(
     ).to(dev)
     if eff_dtype is not None:
         model.backbone.to(dtype=eff_dtype)
+    if gradient_checkpointing:
+        enable_gc = getattr(encoder.backbone, "gradient_checkpointing_enable", None)
+        if enable_gc is not None:
+            try:
+                enable_gc(gradient_checkpointing_kwargs={"use_reentrant": False})
+            except TypeError:
+                enable_gc()
+        cfg_gc = getattr(encoder.backbone, "config", None)
+        if cfg_gc is not None and hasattr(cfg_gc, "use_cache"):
+            cfg_gc.use_cache = False
 
     max_pos = int(getattr(getattr(encoder.backbone, "config", None), "max_position_embeddings", 0) or 0)
     n_params = sum(p.numel() for p in model.parameters())
@@ -213,6 +224,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--seq-lens", type=int, nargs="+", default=[1024, 4096, 8192, 16384, 32768])
     ap.add_argument("--iters", type=int, default=5)
     ap.add_argument("--no-backward", action="store_true")
+    ap.add_argument("--gradient-checkpointing", action="store_true")
     ap.add_argument("--out-json", default="")
     args = ap.parse_args(argv)
 
@@ -225,6 +237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seq_lens=args.seq_lens,
         iters=args.iters,
         check_backward=not args.no_backward,
+        gradient_checkpointing=args.gradient_checkpointing,
     )
     print(_format_report(report))
     if args.out_json:

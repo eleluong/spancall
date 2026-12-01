@@ -226,10 +226,16 @@ def _hermes_type_resolver(pspec: Dict[str, Any]):
     items_type: Optional[str] = None
     if ptype == "array":
         items = pspec.get("items")
+        raw_it: Any = None
         if isinstance(items, dict):
-            items_type = items.get("type")
+            raw_it = items.get("type")
         elif isinstance(items, str):
-            items_type = items
+            raw_it = items
+        if isinstance(raw_it, (list, tuple)):
+            parts = [str(x).strip().lower() for x in raw_it if x is not None and str(x).strip().lower() != "null"]
+            items_type = parts[0] if parts else "string"
+        elif raw_it is not None:
+            items_type = str(raw_it)
     return ptype, items_type, False
 
 

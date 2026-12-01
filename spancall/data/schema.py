@@ -109,6 +109,14 @@ class ParameterSchema:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "ParameterSchema":
+        raw_items = d.get("items_type")
+        if isinstance(raw_items, (list, tuple)):
+            parts = [str(x).strip().lower() for x in raw_items if x is not None and str(x).strip().lower() != "null"]
+            norm_items: Optional[str] = parts[0] if parts else "string"
+        elif raw_items is not None:
+            norm_items = str(raw_items)
+        else:
+            norm_items = None
         return cls(
             name=str(d.get("name", "")),
             description=str(d.get("description", "")),
@@ -116,7 +124,7 @@ class ParameterSchema:
             required=bool(d.get("required", True)),
             enum=list(d["enum"]) if d.get("enum") is not None else None,
             default=d.get("default"),
-            items_type=d.get("items_type"),
+            items_type=norm_items,
             entity_class=d.get("entity_class"),
         )
 

@@ -322,12 +322,20 @@ class _RowCtx:
         return self.tindex.snap_char_range(int(cs), int(ce))
 
 
-def _normalize_param_type(raw_type: Optional[str]) -> Tuple[str, bool]:
-    """Normalize JSON-schema parameter type (including union strings like ``"['string', 'null']"``).
+def _normalize_param_type(raw_type: Any) -> Tuple[str, bool]:
+    """Normalize JSON-schema parameter type (including union lists or strings like ``"['string', 'null']"``).
 
     Returns ``(primary_type, is_nullable)``.
     """
-    raw = (raw_type or "string").strip().lower()
+    if isinstance(raw_type, (list, tuple)):
+        parts = [str(x).strip().lower() for x in raw_type if x is not None]
+        is_nullable = "null" in parts
+        for candidate in ("boolean", "integer", "number", "date", "datetime", "time", "array", "object", "string"):
+            if candidate in parts:
+                return candidate, is_nullable
+        non_null = [p for p in parts if p and p != "null"]
+        return (non_null[0] if non_null else "string"), is_nullable
+    raw = str(raw_type or "string").strip().lower()
     is_nullable = "null" in raw
     if raw.startswith("["):
         for candidate in ("boolean", "integer", "number", "date", "datetime", "time", "array", "object", "string"):
@@ -556,7 +564,7 @@ class CandidateMaskBuilder:
                 tindex=ctx.tindex,
             )
             cands.extend(bracket_cands)
-            items_type = (getattr(param_schema, "items_type", None) or "string").strip().lower()
+            items_type, _ = _normalize_param_type(getattr(param_schema, "items_type", None))
             null_cands = self._null_candidates(ctx_null, eidx, tok_by_entry, param_schema)
 
             if enum_vals is not None:
@@ -1393,7 +1401,7 @@ def classify_parity_miss(
     if is_restricted:
         return "never_generated_typefilter"
     if ptype == "array":
-        items_type = (getattr(param_schema, "items_type", None) or "string").strip().lower()
+        items_type, _ = _normalize_param_type(getattr(param_schema, "items_type", None))
         if items_type in ("integer", "number", "boolean", "date", "datetime", "time"):
             return "never_generated_typefilter"
     if (te - ts + 1) > int(max_span_width):
