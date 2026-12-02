@@ -206,7 +206,8 @@ v4_cfg["model"]["trust_remote_code"] = TRUST_REMOTE_CODE
 v4_cfg["model"]["max_seq_len"] = MAX_SEQ_LEN
 v4_cfg["model"]["max_span_width"] = MAX_SPAN_WIDTH
 v4_cfg["model"]["attn_implementation"] = ATTN_IMPLEMENTATION
-v4_cfg["model"]["torch_dtype"] = TORCH_DTYPE
+# Keep master weights in fp32 for AdamW stability; AMP autocast uses mixed_precision=TORCH_DTYPE (bf16).
+v4_cfg["model"]["torch_dtype"] = "fp32"
 v4_cfg["data"]["pack_tools"] = PACK_TOOLS
 v4_cfg["data"]["recent"]["context_budget_tokens"] = CONTEXT_BUDGET_TOK
 

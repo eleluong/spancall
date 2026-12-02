@@ -500,3 +500,81 @@ def test_tool_head_no_cls_fallback() -> None:
     tool_emb = torch.randn(3, 4, 16)
     out = ToolHead(16)(tool_emb, None)
     assert out.shape == (3, 4)
+
+
+def test_evaluate_exact_call_uses_binary_head_when_enabled() -> None:
+    """When use_binary_tool_head=True, exact_call must score tool_head_binary, not untrained tool_head."""
+    model = _model()
+    batch = _batch()
+    # Force all rows in batch to target tool index 1 and span candidate 0
+    batch["tool_targets"] = torch.tensor([1, 1], dtype=torch.long)
+    batch["pos_indices"] = torch.zeros_like(batch["pos_indices"])
+    # Make pointer head always pick candidate 0
+    class _PerfectPtr(torch.nn.Module):
+        def forward(self, param_h, H, candidate_masks=None):
+            B, K, _ = param_h.shape
+            C = candidate_masks["starts"].size(-1)
+            logits = torch.full((B, K, C), -10.0)
+            logits[:, :, 0] = 10.0
+            return {"span_logits": logits}
+
+    model.pointer_head = _PerfectPtr()
+    # Untrained CE head predicts wrong tool (0); trained binary head predicts right tool (1)
+    model.tool_head = _ConstantHead([5.0, -5.0, -5.0])
+    model.tool_head_binary = _ConstantHead([-5.0, 5.0, -5.0])
+
+    t = LeanTrainer(
+        model=model,
+        lr_encoder=1e-3,
+        lr_head=1e-3,
+        device="cpu",
+        use_amp=False,
+        use_binary_tool_head=True,
+    )
+    ev = t.evaluate([batch])
+    assert ev["tool_acc"] == pytest.approx(0.0)
+    assert ev["tool_binary_acc"] == pytest.approx(1.0)
+    assert ev["exact_call"] == pytest.approx(1.0)
+
+
+def test_train_step_exposes_tool_binary_key_for_step_logging() -> None:
+    t = LeanTrainer(
+        model=_model(),
+        lr_encoder=1e-3,
+        lr_head=1e-3,
+        device="cpu",
+        use_amp=False,
+        use_binary_tool_head=True,
+    )
+    m = t.train_step(_batch())
+    assert "tool_binary" in m
+    assert m["tool_binary"] == pytest.approx(m["tool_binary_loss"])
+
+
+def test_build_lean_optimizer_groups_decays_modernbert_layers() -> None:
+    from spancall.lean.trainer import build_lean_optimizer_groups
+
+    class _FakeBackboneInner(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Linear(8, 8) for _ in range(4)])
+
+    class _FakeEncoder(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.backbone = _FakeBackboneInner()
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.backbone = _FakeEncoder()
+            self.head = torch.nn.Linear(8, 2)
+
+    groups = build_lean_optimizer_groups(
+        _FakeModel(), lr_encoder=2e-5, lr_head=1e-4, layer_decay=0.9
+    )
+    lrs = [round(g["lr"], 12) for g in groups]
+    # head (1e-4) + 4 distinct decayed encoder layer LRs (2e-5 * 0.9^k for k=0..3)
+    assert len(set(lrs)) == 5
+    assert lrs[0] == pytest.approx(1e-4)
+    assert lrs[-1] == pytest.approx(2e-5 * (0.9 ** 3))

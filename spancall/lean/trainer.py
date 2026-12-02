@@ -245,7 +245,7 @@ def build_lean_optimizer_groups(
             n_layers = len(obj)
             for l, layer in enumerate(obj):
                 for name, _p in layer.named_parameters():
-                    full = f"{attr}.{name}"
+                    full = f"{attr}.{l}.{name}"
                     layer_index[full] = l
                     enc_param_names.add(full)
             break
@@ -296,7 +296,7 @@ class LeanTrainer(BaseTrainer):
         lr_encoder: Optional[float] = None,
         lr_head: Optional[float] = None,
         weight_decay: Optional[float] = None,
-        layer_decay: float = 0.85,
+        layer_decay: Optional[float] = None,
         max_grad_norm: float = 1.0,
         device: Optional[str] = None,
         use_amp: bool = True,
@@ -335,7 +335,11 @@ class LeanTrainer(BaseTrainer):
         self.weight_decay = float(
             weight_decay if weight_decay is not None else (getattr(opt_cfg, "weight_decay", 0.01) if opt_cfg else 0.01)
         )
-        self.layer_decay = layer_decay
+        self.layer_decay = float(
+            layer_decay
+            if layer_decay is not None
+            else (getattr(opt_cfg, "layerwise_decay", 0.85) if opt_cfg else 0.85)
+        )
         self.max_grad_norm = max_grad_norm
 
         if device is not None:
@@ -392,6 +396,7 @@ class LeanTrainer(BaseTrainer):
         self.scheduler: Optional[CosineWarmupSchedule] = None
         self.step = 0
         self.global_step = 0
+        self.opt_step = 0
         self._accum_i = 0
         self.stage = "T2"
         # Keep the loss objective in lock-step with the flag even when a caller
@@ -708,6 +713,7 @@ class LeanTrainer(BaseTrainer):
         if "tool_binary" in loss_out:
             # Reference metric in the CE arm, trained objective in the binary arm.
             out_metrics["tool_binary_loss"] = _log_loss(loss_out["tool_binary"].item())
+            out_metrics["tool_binary"] = out_metrics["tool_binary_loss"]
             out_metrics["tool_binary_micro"] = _acc.value("tool_binary")
         # Raw sums/counts are returned so `run_stage` can aggregate them across
         # micro-batches without re-deriving them from a rounded mean.
@@ -769,6 +775,7 @@ class LeanTrainer(BaseTrainer):
         self.optimizer.zero_grad(set_to_none=True)
         if self.scheduler is not None:
             self.scheduler.step()
+        self.opt_step += 1
         self._accum_i = 0
 
     def evaluate(
@@ -961,8 +968,15 @@ class LeanTrainer(BaseTrainer):
                         if valid_bin.any():
                             tool_bin_hits += int(((b_pred == tt) & valid_bin).sum().item())
                             n_tool_bin += int(valid_bin.sum().item())
+                    # Use the trained tool head for whole-call exactness (`exact_call`),
+                    # which drives best-checkpoint selection and early stopping.
+                    active_pred_tools = (
+                        fp32_preds["tool_binary_logits"].argmax(-1)
+                        if (self.use_binary_tool_head and "tool_binary_logits" in fp32_preds)
+                        else pred_tools
+                    )
                     # rows without a supervised tool target are not penalised.
-                    row_ok = row_ok & ((pred_tools == tt) | ~valid_tool)
+                    row_ok = row_ok & ((active_pred_tools == tt) | ~valid_tool)
                     # Diagnostic: mean number of real candidate tools per row.
                     # 1.0 => H1 is a singleton softmax, so tool_acc is vacuous
                     # Rows without a
@@ -1226,8 +1240,17 @@ class LeanTrainer(BaseTrainer):
                 yield [rows[i] for i in b_idx]
 
     def _steps_per_epoch(self, rows: Sequence[Dict[str, Any]], batch_size: int) -> int:
-        """Number of micro-batches this worker executes per epoch."""
-        return max(len(list(self.make_batches(rows, batch_size, shuffle=False))), 1)
+        """Number of micro-batches this worker executes per epoch.
+
+        Uses the same length-bucketed megabatch packing as ``run_stage`` (with a
+        local RNG so ``self._rng`` is untouched) so ``total_steps`` and the LR
+        schedule match the actual epoch step count instead of over-estimating
+        from unsorted packing.
+        """
+        return max(
+            len(list(self.make_batches(rows, batch_size, shuffle=True, rng=random.Random(0)))),
+            1,
+        )
 
     def run_stage(self, stage: str, data: List[Dict[str, Any]], num_epochs: int) -> Dict[str, float]:
         self.stage = stage
@@ -1352,7 +1375,7 @@ class LeanTrainer(BaseTrainer):
                     _log_parts = [
                         f"[lean-train:{stage}] ep={epoch}/{num_epochs}",
                         f"step={steps}/{total_steps}",
-                        f"opt={self.global_step}",
+                        f"opt={self.opt_step}",
                         f"loss={losses.get('loss', float('nan')):.4f}",
                     ]
                     if _ptr_l is not None and math.isfinite(_ptr_l):

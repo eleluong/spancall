@@ -77,23 +77,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def build_encoder(cfg: TrainingConfig, tokenizer: Any):
-    """Construct the backbone encoder, registering the marker tokens."""
-    import torch
-    from spancall.model.encoder import SpanCallTransformerEncoder
+    """Construct the backbone encoder, registering the marker tokens.
 
-    pretrained_kw: Dict[str, Any] = {}
-    mp = getattr(cfg.optimization, "mixed_precision", "bf16")
-    if torch.cuda.is_available() and mp == "bf16":
-        pretrained_kw["dtype"] = torch.bfloat16
+    Master weights are kept in fp32 so AdamW updates at ~2.5e-5 do not
+    underflow bfloat16's 7-bit mantissa; ``LeanTrainer`` runs forward/backward
+    under ``torch.amp.autocast("cuda", dtype=torch.bfloat16)`` for bf16 compute.
+    """
+    from spancall.model.encoder import SpanCallTransformerEncoder
 
     enc = SpanCallTransformerEncoder(
         model_name_or_path=cfg.model.backbone_name,
         hidden_dropout_prob=cfg.model.dropout,
         tokenizer=tokenizer,
         attn_implementation=cfg.model.attn_implementation,
-        torch_dtype=cfg.model.torch_dtype,
+        torch_dtype="fp32",
         trust_remote_code=cfg.model.trust_remote_code,
-        **pretrained_kw,
     )
     if tokenizer is not None:
         from span_template.sanitize import SPECIAL_MARKER_TOKENS
