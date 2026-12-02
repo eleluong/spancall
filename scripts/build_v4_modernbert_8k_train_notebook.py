@@ -127,32 +127,40 @@ MAX_SPAN_WIDTH       = 16
 MAX_CANDS            = 1024
 MAX_DEV_ROWS         = 2000
 
-# --- Data & Training Knobs (tuned for 32 GB VRAM, no GC recompute tax) ---
-HF_DATASET_ID        = "convoicon/spancall"
-HF_DATASET_CONFIG    = "v4"
-DATA_SOURCES         = ["hermes_agent_traces", "hermes", "xlam"]
-DATA_FRACTION        = 0.05
-SOURCE_FRACTIONS     = {}
-NUM_WORKERS          = min(8, os.cpu_count() or 2)
-NUM_EPOCHS           = 2
-MICRO_BATCH_SIZE     = 8         # Packs short xlam/hermes rows (~750-1K tok) up to the 12K token cap
-EFFECTIVE_BATCH      = 128       # accum = 128 / 8 = 16
-MAX_TOKENS_PER_BATCH = 12288     # ~26-27 GB peak VRAM with GRAD_CHECKPOINTING=False (safe ~5 GB headroom)
-GRAD_CHECKPOINTING   = False     # ~25-30% faster than True; fits cleanly in 32 GB at 12K tok/batch
-SEED                 = 42
+# --- Data & Training Knobs (tuned for 32 GB VRAM, balanced v3.3 + 8K agentic mix) ---
+HF_DATASET_ID          = "convoicon/spancall"
+HF_DATASET_CONFIG      = "v4"
+DATA_SOURCES           = ["hermes_agent_traces", "hermes", "xlam"]
+DATA_FRACTION          = 1.0       # Fallback fraction for sources not listed in SOURCE_FRACTIONS
+SOURCE_FRACTIONS       = {
+    "hermes_agent_traces": 0.15,   # ~30K long multi-turn agentic rows (avoids drowning Hermes/xLAM schema diversity)
+    "hermes": 1.0,                 # 100% Hermes (~19K 1-call rows; upsampled 1:1 with xLAM when BALANCE_HERMES_TO_XLAM=True)
+    "xlam": 1.0,                   # 100% xLAM (~69K 1-call rows)
+}
+BALANCE_HERMES_TO_XLAM = True      # Match v3.3: upsample Hermes 1:1 with xLAM using fresh per-copy jitter_seed
+NUM_WORKERS            = min(8, os.cpu_count() or 2)
+NUM_EPOCHS             = 3
+MICRO_BATCH_SIZE       = 8         # Packs short xlam/hermes rows (~750-1K tok) up to the 12K token cap
+EFFECTIVE_BATCH        = 128       # accum = 128 / 8 = 16
+MAX_TOKENS_PER_BATCH   = 12288     # ~26-27 GB peak VRAM with GRAD_CHECKPOINTING=False (safe ~5 GB headroom)
+GRAD_CHECKPOINTING     = False     # ~25-30% faster than True; fits cleanly in 32 GB at 12K tok/batch
+SEED                   = 42
 
 # --- Evaluation Knobs (HF v4 + Frozen v3.3) ---
-EVAL_BATCH_SIZE      = 16        # Safe on 32 GB in inference mode (no backward activations)
-EVAL_WORKERS         = NUM_WORKERS
-MAX_V4_EVAL_ROWS     = 2000
-RUN_V3_3_EVAL        = True
-EVAL_V3_3_DIR        = str(PROJECT_ROOT / "data" / "eval_v3_3")
-ADV_LIMIT            = 500
+EVAL_BATCH_SIZE        = 16        # Safe on 32 GB in inference mode (no backward activations)
+EVAL_WORKERS           = NUM_WORKERS
+MAX_V4_EVAL_ROWS       = 2000
+RUN_V3_3_EVAL          = True
+EVAL_V3_3_DIR          = str(PROJECT_ROOT / "data" / "eval_v3_3")
+ADV_LIMIT              = 500
 
 # --- Output & Optional HF Hub Push ---
-EXPERIMENT_NAME      = "spancall_v4_modernbert_8k"
-_traces_pct          = int(round(SOURCE_FRACTIONS.get("hermes_agent_traces", DATA_FRACTION) * 100))
-TENSOR_DIR           = str(PROJECT_ROOT / "data" / f"tensorized_v4_modernbert_8k_f{int(round(DATA_FRACTION * 100))}_t{_traces_pct}")
+EXPERIMENT_NAME        = "spancall_v4_modernbert_8k"
+_t_pct                 = int(round(SOURCE_FRACTIONS.get("hermes_agent_traces", DATA_FRACTION) * 100))
+_h_pct                 = int(round(SOURCE_FRACTIONS.get("hermes", DATA_FRACTION) * 100))
+_x_pct                 = int(round(SOURCE_FRACTIONS.get("xlam", DATA_FRACTION) * 100))
+_bal_tag               = "_bal" if BALANCE_HERMES_TO_XLAM else ""
+TENSOR_DIR             = str(PROJECT_ROOT / "data" / f"tensorized_v4_modernbert_8k_t{_t_pct}_h{_h_pct}_x{_x_pct}{_bal_tag}")
 RESULTS_DIR          = str(PROJECT_ROOT / "results" / "v4_modernbert_8k")
 HF_REPO_ID           = "convoicon/spancall-lean-v4-modernbert-8k"
 HF_PUSH_PRIVATE      = True
@@ -264,7 +272,25 @@ tensor_root.mkdir(parents=True, exist_ok=True)
 
 MAX_POS = int(v4_cfg["optimization"].get("max_pos", 1))
 
-train_lines = []
+def _upsample_with_copy_idx(lines, target_n: int, seed: int):
+    # Return target_n (raw_line, copy_idx) pairs for fresh per-copy distractor jitter.
+    if not lines or len(lines) >= target_n:
+        return [(l, 0) for l in lines[:target_n]]
+    out = []
+    full_copies, rem = divmod(target_n, len(lines))
+    for c_idx in range(full_copies):
+        for l in lines:
+            out.append((l, c_idx))
+    if rem > 0:
+        rng = random.Random(int(seed) + full_copies * 31)
+        idxs = list(range(len(lines)))
+        rng.shuffle(idxs)
+        for idx_i in idxs[:rem]:
+            out.append((lines[idx_i], full_copies))
+    return out
+
+
+train_by_source = {}
 dev_by_source = {}
 pool_tools = []
 for src in DATA_SOURCES:
@@ -274,14 +300,32 @@ for src in DATA_SOURCES:
     tr_l = ds_tr["payload_json"]
     dv_l = ds_dv["payload_json"]
     print(f"Source {src:<20} (1-call): train_rows={len(tr_l):6d} | dev_rows={len(dv_l):5d}")
-    train_lines.extend(tr_l)
+    train_by_source[src] = tr_l
     if dv_l:
-        dev_by_source[f"dev_{src}"] = dv_l
+        dev_by_source[f"dev_{src}"] = [(l, 0) for l in dv_l]
     for raw in tr_l:
         pool_tools.extend(UnifiedSample.from_dict(json.loads(raw)).tools)
 
+train_pairs = []
+if BALANCE_HERMES_TO_XLAM and "hermes" in train_by_source and "xlam" in train_by_source:
+    _h_raw = train_by_source["hermes"]
+    _x_raw = train_by_source["xlam"]
+    _target = max(len(_h_raw), len(_x_raw))
+    _h_pairs = _upsample_with_copy_idx(_h_raw, _target, SEED)
+    _x_pairs = _upsample_with_copy_idx(_x_raw, _target, SEED + 7)
+    train_pairs.extend(_h_pairs)
+    train_pairs.extend(_x_pairs)
+    print(f"[balance] hermes={len(_h_raw)} -> {len(_h_pairs)} | xlam={len(_x_raw)} -> {len(_x_pairs)}")
+    for src, tr_l in train_by_source.items():
+        if src not in ("hermes", "xlam"):
+            train_pairs.extend([(l, 0) for l in tr_l])
+else:
+    for tr_l in train_by_source.values():
+        train_pairs.extend([(l, 0) for l in tr_l])
+
+random.Random(SEED).shuffle(train_pairs)
 pool = ToolPool(pool_tools, seed=SEED)
-print(f"Combined ToolPool size: {len(pool)} tools | MAX_POS={MAX_POS}")
+print(f"Combined ToolPool size: {len(pool)} tools | total train_pairs={len(train_pairs)} | MAX_POS={MAX_POS}")
 
 
 def _serialize_row(row):
@@ -289,7 +333,7 @@ def _serialize_row(row):
 
 
 def _tensorize_one(task):
-    i, line, is_train = task
+    i, copy_idx, line, is_train = task
     try:
         sample = UnifiedSample.from_dict(json.loads(line))
         if sample.n_calls > 1:
@@ -310,7 +354,7 @@ def _tensorize_one(task):
             k_recent=64,
             context_budget_tokens=CONTEXT_BUDGET_TOK,
             jitter=is_train,
-            jitter_seed=(SEED + i) if is_train else SEED,
+            jitter_seed=(SEED + int(copy_idx) * 1009 + i) if is_train else SEED,
             jitter_min_tools=1,
             include_abstain=False,
         )
@@ -328,12 +372,12 @@ def _tensorize_one(task):
 
 
 def _tensorize_chunk(chunk_task):
-    start_idx, chunk_lines, is_train = chunk_task
+    start_idx, chunk_pairs, is_train = chunk_task
     out_lines = []
     lens = []
     drops = {}
-    for offset, line in enumerate(chunk_lines):
-        out_line, n_tok, drop_reason = _tensorize_one((start_idx + offset, line, is_train))
+    for offset, (line, copy_idx) in enumerate(chunk_pairs):
+        out_line, n_tok, drop_reason = _tensorize_one((start_idx + offset, copy_idx, line, is_train))
         if drop_reason is not None:
             drops[drop_reason] = drops.get(drop_reason, 0) + 1
             continue
@@ -342,7 +386,7 @@ def _tensorize_chunk(chunk_task):
     return out_lines, lens, drops
 
 
-def _tensorize_split(split_name: str, lines, is_train: bool):
+def _tensorize_split(split_name: str, pairs, is_train: bool):
     t0 = time.perf_counter()
     out_path = tensor_root / f"{split_name}.jsonl"
     kept = 0
@@ -350,10 +394,10 @@ def _tensorize_split(split_name: str, lines, is_train: bool):
     seq_lens = []
     chunk_size = 128
     chunks = [
-        (i, lines[i : i + chunk_size], is_train)
-        for i in range(0, len(lines), chunk_size)
+        (i, pairs[i : i + chunk_size], is_train)
+        for i in range(0, len(pairs), chunk_size)
     ]
-    use_fork = NUM_WORKERS > 1 and len(lines) >= 128 and "fork" in multiprocessing.get_all_start_methods()
+    use_fork = NUM_WORKERS > 1 and len(pairs) >= 128 and "fork" in multiprocessing.get_all_start_methods()
     with out_path.open("w", encoding="utf-8") as fh:
         if use_fork:
             ctx = multiprocessing.get_context("fork")
@@ -382,11 +426,11 @@ def _tensorize_split(split_name: str, lines, is_train: bool):
     p95 = seq_lens[int(len(seq_lens) * 0.95)] if seq_lens else 0
     mx = seq_lens[-1] if seq_lens else 0
     dt = time.perf_counter() - t0
-    print(f"[{split_name:<22}] kept={kept:6d}/{len(lines):6d} ({dt:.1f}s) | seq_len p50={p50} p95={p95} max={mx} | drops={dict(drops)}", flush=True)
+    print(f"[{split_name:<22}] kept={kept:6d}/{len(pairs):6d} ({dt:.1f}s) | seq_len p50={p50} p95={p95} max={mx} | drops={dict(drops)}", flush=True)
     return kept
 
 
-N_TRAIN = _tensorize_split("t2", train_lines, is_train=True)
+N_TRAIN = _tensorize_split("t2", train_pairs, is_train=True)
 EVAL_SPLITS = []
 for dv_name, dv_lines in dev_by_source.items():
     if _tensorize_split(dv_name, dv_lines, is_train=False) > 0:

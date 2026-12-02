@@ -480,7 +480,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ingestors = {
         "hermes": (ingest_hermes, "schema"),
         "xlam": (ingest_xlam, "gt_tool"),
-        "hermes_agent_traces": (ingest_hermes_agent_traces, "schema"),
+        "hermes_agent_traces": (ingest_hermes_agent_traces, "trajectory"),
     }
 
     reports: Dict[str, Any] = {}

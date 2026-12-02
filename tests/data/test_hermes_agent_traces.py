@@ -149,3 +149,47 @@ def test_v4_ultrabert_32k_yaml_loads_cleanly() -> None:
     assert cfg.model.torch_dtype == "bf16"
     assert cfg.data.recent.context_budget_tokens == 12288
     assert cfg.optimization.max_tokens_per_batch == 16384
+
+
+def test_trajectory_partition_disjoint_and_preserves_domains() -> None:
+    from spancall.data.partition import partition_schema_groups, trajectory_key
+    from spancall.data.schema import GroundTruthCall, ParameterSchema, Split, ToolDefinition, UnifiedSample
+
+    coding_tool = ToolDefinition(
+        name="terminal",
+        description="Run command",
+        parameters=[ParameterSchema(name="cmd", description="Command", param_type="string", required=True)],
+    )
+    browser_tool = ToolDefinition(
+        name="browser_navigate",
+        description="Open URL",
+        parameters=[ParameterSchema(name="url", description="URL", param_type="string", required=True)],
+    )
+    samples = []
+    for i in range(40):
+        tool = coding_tool if i < 20 else browser_tool
+        for turn in (1, 2):
+            samples.append(
+                UnifiedSample(
+                    sample_id=f"hermes_agent::kimi::row_{i}::t{turn}",
+                    source_dataset="hermes_agent_traces",
+                    utterance=f"Do task {i} turn {turn}",
+                    tools=[tool],
+                    ground_truth_calls=[GroundTruthCall(tool_name=tool.name, arguments={"cmd": "ls"} if tool is coding_tool else {"url": "https://a.com"})],
+                    metadata={"trajectory_id": f"kimi::row_{i}"},
+                )
+            )
+
+    splits, _ = partition_schema_groups(
+        samples,
+        {"train": 0.70, "dev": 0.15, "calib": 0.05, "test_ood_schema": 0.10},
+        seed=42,
+        group_by="trajectory",
+    )
+    train_tids = {trajectory_key(s) for s in splits[Split.TRAIN]}
+    dev_tids = {trajectory_key(s) for s in splits[Split.DEV]}
+    # Zero trajectory leakage between train and dev
+    assert train_tids.isdisjoint(dev_tids)
+    # Both domains appear in train (unlike group_by="schema" which isolates whole domains)
+    train_tools = {s.ground_truth_calls[0].tool_name for s in splits[Split.TRAIN]}
+    assert train_tools == {"terminal", "browser_navigate"}

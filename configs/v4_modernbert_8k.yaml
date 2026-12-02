@@ -79,7 +79,7 @@ optimization:
   optimizer: "adamw"
   scheduler: "cosine_warmup"
   min_lr_ratio: 0.10
-  num_epochs: 2
+  num_epochs: 3
   mixed_precision: "bf16"
   early_stopping_patience: 1
   early_stopping_min_delta: 1.0e-4

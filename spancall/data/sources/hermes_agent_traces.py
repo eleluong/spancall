@@ -274,6 +274,7 @@ class HermesAgentTracesLoader(BaseDatasetLoader):
                                     recent_context=ctx_snapshot,
                                     metadata={
                                         "config": self.config_name,
+                                        "trajectory_id": f"{self.config_name}::{row_id}",
                                         "category": category,
                                         "subcategory": subcategory,
                                         "turn_index": turn_idx,
@@ -307,6 +308,7 @@ class HermesAgentTracesLoader(BaseDatasetLoader):
                                     stratum=Stratum.A,
                                     metadata={
                                         "config": self.config_name,
+                                        "trajectory_id": f"{self.config_name}::{row_id}",
                                         "category": category,
                                         "subcategory": subcategory,
                                         "turn_index": turn_idx,

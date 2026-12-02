@@ -66,6 +66,29 @@ def gt_tool_key(sample: UnifiedSample) -> Tuple[str, ...]:
     return names or schema_key(sample)
 
 
+def trajectory_key(sample: UnifiedSample) -> Tuple[str, ...]:
+    """Deterministic key for the parent conversation/trajectory of a sample.
+
+    Used for multi-turn agentic corpora (e.g. ``hermes_agent_traces``) that
+    share a small number of fixed agent toolsets (coding, browser, etc.).
+    Grouping by ``schema`` would dump an entire agent domain (e.g. all browser
+    tools) exclusively into ``dev``; grouping by trajectory keeps every turn
+    and augmented variant of the same conversation in one split (zero leakage)
+    while distributing all agent domains proportionally across splits.
+    """
+    meta = sample.metadata or {}
+    tid = meta.get("trajectory_id")
+    if tid:
+        return (str(tid),)
+    sid = str(sample.sample_id or "")
+    if sid:
+        parts = sid.split("::")
+        if len(parts) >= 3 and parts[0] == "hermes_agent":
+            return (parts[0], parts[1], parts[2])
+        return (parts[0],)
+    return schema_key(sample)
+
+
 def partition_schema_disjoint(
     samples: Sequence[UnifiedSample],
     ratios: Optional[Dict[str, float]] = None,
@@ -215,9 +238,11 @@ def partition_schema_groups(
             ``{"train": 0.80, "dev": 0.05, "calib": 0.05,
                 "test_ood_schema": 0.10}``. Ratios are normalized to sum 1.
         seed: RNG seed for deterministic assignment.
-        group_by: ``"schema"`` (sorted candidate tool names, default) or
+        group_by: ``"schema"`` (sorted candidate tool names, default),
             ``"gt_tool"`` (sorted ground-truth tool names, recommended for
-            multi-tool-candidate corpora like xLAM).
+            multi-tool-candidate corpora like xLAM), or ``"trajectory"``
+            (parent conversation ID, recommended for fixed-toolset multi-turn
+            agentic corpora like ``hermes_agent_traces``).
 
     Returns:
         ``(splits, report)``: ``splits`` maps ``Split`` -> samples; ``report``
@@ -225,9 +250,15 @@ def partition_schema_groups(
     """
     if not targets:
         raise ValueError("targets must be non-empty")
-    if group_by not in ("schema", "gt_tool"):
-        raise ValueError(f"Unknown group_by={group_by!r}; expected 'schema' or 'gt_tool'")
-    key_fn = gt_tool_key if group_by == "gt_tool" else schema_key
+    if group_by not in ("schema", "gt_tool", "trajectory"):
+        raise ValueError(
+            f"Unknown group_by={group_by!r}; expected 'schema', 'gt_tool', or 'trajectory'"
+        )
+    key_fn = (
+        gt_tool_key
+        if group_by == "gt_tool"
+        else (trajectory_key if group_by == "trajectory" else schema_key)
+    )
     # Normalize ratios over the requested splits (key by Split).
     total = sum(float(v) for v in targets.values())
     norm: Dict[Split, float] = {}
