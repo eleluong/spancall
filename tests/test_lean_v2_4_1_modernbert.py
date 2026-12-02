@@ -37,9 +37,7 @@ def test_encoder_modernbert_disables_compile_and_omits_none_token_type_ids():
 
     lm = LeanSpanCallModel(encoder=enc, head_dim=16, max_span_width=8)
     tool_logits = lm.tool_head(H[:, 1:3], H[:, 0])
-    bin_logits = lm.tool_head_binary(H[:, 1:3], H[:, 0])
     assert tool_logits.shape == (1, 2)
-    assert bin_logits.shape == (1, 2)
 
 
 def test_apply_lora_auto_adapts_modernbert_modules():

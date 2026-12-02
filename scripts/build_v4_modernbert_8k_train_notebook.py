@@ -47,8 +47,8 @@ CELLS: List[Dict[str, Any]] = [
 
 Apples-to-apples comparison notebook against `spancall_v4_ultrabert_32k_train.ipynb`:
 1. **Backbone Compatibility & 1K–8K Scaling Probe:** Verifies `answerdotai/ModernBERT-large` (395M, native 8,192 window, `sdpa` / `flash_attention_2`, `bf16`) latency, VRAM, and gradient flow across `1024, 2048, 4096, 8192`.
-2. **Native HF Multi-Turn Data Mix (`convoicon/spancall`, config `v4`, `seed=42`):** Pulls pre-aligned `hermes_agent_traces` (`kimi` + `glm-5.1`) + `hermes` + `xlam` natively via `datasets.load_dataset` (Parquet/Arrow, no local JSONL prep), subsampling `train` to `DATA_FRACTION` (default `0.05` for ~12 GB VRAM fast runs).
-3. **8K Tensorization:** Packs 3–12 candidate tools + up to 6,144 tokens of `<|ctx_recent|>` with `include_abstain=True` and reports `p50 / p95 / max` sequence lengths and truncation counts.
+2. **Native HF Multi-Turn Data Mix (`convoicon/spancall`, config `v4`, `seed=42`):** Pulls pre-aligned `hermes_agent_traces` (`kimi` + `glm-5.1`) + `hermes` + `xlam` natively via `datasets.load_dataset` (Parquet/Arrow, no local JSONL prep), subsampling `train` to `DATA_FRACTION` (default `0.05`, tuned for 32 GB VRAM).
+3. **8K Tensorization:** Packs 1–6 candidate tools (floor, keeping all native agent tools) + up to 5,120 tokens of `<|ctx_recent|>` matching v3.3 dev/train tensorization (`max_pos=1`) and reports `p50 / p95 / max` sequence lengths and truncation counts.
 4. **Training (`LeanTrainer`):** Trains `ModernBERT-large` @ 8K in `bf16` with macro-averaged dev early stopping (`dev_hermes_agent_traces`, `dev_hermes`, `dev_xlam`).
 5. **Agentic Verification:** Persists `resolve_config.json` and runs the 16-task extended τ-bench suite (`llm_only`, `router_schema`, `prefetch_router`, `shadow`).
 6. **Held-Out Two-Step Evaluation (HF `v4` + Frozen `v3.3`):** Evaluates `v4_resolver` on both the native HF `v4` `*_eval` splits (`hermes_agent_traces_eval`, `hermes_eval`, `xlam_eval`) and the frozen v3.3 Tier 1 & Tier 2 splits (`fair_*`, `full_*`, `ood_schema`, `ood_para`, `adversarial`) with `scripts/export_v3_3_results.py` (`audit_report.md`).
@@ -119,35 +119,35 @@ print("torch:", torch.__version__, "| transformers:", transformers.__version__)
 BACKBONE             = "answerdotai/ModernBERT-large"
 TRUST_REMOTE_CODE    = False
 MAX_SEQ_LEN          = 8192      # Native ModernBERT-large window
-CONTEXT_BUDGET_TOK   = 6144
+CONTEXT_BUDGET_TOK   = 5120      # Leaves ~3K tokens for native agent tool schemas + utterance inside 8,192 window
 ATTN_IMPLEMENTATION  = "auto"    # "auto" | "flash_attention_2" | "sdpa" | "eager"
 TORCH_DTYPE          = "bf16" if (torch.cuda.is_available() and getattr(torch.cuda, "is_bf16_supported", lambda: False)()) else ("fp16" if torch.cuda.is_available() else "fp32")
-PACK_TOOLS           = 12
+PACK_TOOLS           = 6         # Match v3.3 floor (keeps all native agent tools on hermes_agent_traces)
 MAX_SPAN_WIDTH       = 16
 MAX_CANDS            = 1024
-MAX_DEV_ROWS         = 2000      # Per-source cap on dev rows to keep tensorization & eval fast
+MAX_DEV_ROWS         = 2000
 
-# --- Data & Training Knobs (0.05 data fraction, tuned for ~12 GB VRAM) ---
+# --- Data & Training Knobs (tuned for 32 GB VRAM, no GC recompute tax) ---
 HF_DATASET_ID        = "convoicon/spancall"
 HF_DATASET_CONFIG    = "v4"
 DATA_SOURCES         = ["hermes_agent_traces", "hermes", "xlam"]
-DATA_FRACTION        = 0.05      # 5% of each source's train split (~14.5K raw / ~10.6K tensorized rows)
-SOURCE_FRACTIONS     = {}        # Optional per-source overrides; empty = use DATA_FRACTION (0.05) for all sources
-NUM_WORKERS          = min(8, os.cpu_count() or 2)  # Match actual CPU cores to avoid oversubscription on 2-core Colab
-NUM_EPOCHS           = 3
-MICRO_BATCH_SIZE     = 16        # Lets short xlam/hermes rows (~1K tok) fill the 16K token budget
-EFFECTIVE_BATCH      = 128       # accum = 128 / 16 = 8
-MAX_TOKENS_PER_BATCH = 16384     # ~10-11 GB peak VRAM with GRAD_CHECKPOINTING=True (drop to 12288 if tight on 12 GB)
-GRAD_CHECKPOINTING   = True      # Required for 8K context in ~12 GB VRAM (~0.30 MB/tok vs ~1.37 MB/tok)
+DATA_FRACTION        = 0.05
+SOURCE_FRACTIONS     = {}
+NUM_WORKERS          = min(8, os.cpu_count() or 2)
+NUM_EPOCHS           = 2
+MICRO_BATCH_SIZE     = 8         # Packs short xlam/hermes rows (~750-1K tok) up to the 12K token cap
+EFFECTIVE_BATCH      = 128       # accum = 128 / 8 = 16
+MAX_TOKENS_PER_BATCH = 12288     # ~26-27 GB peak VRAM with GRAD_CHECKPOINTING=False (safe ~5 GB headroom)
+GRAD_CHECKPOINTING   = False     # ~25-30% faster than True; fits cleanly in 32 GB at 12K tok/batch
 SEED                 = 42
 
 # --- Evaluation Knobs (HF v4 + Frozen v3.3) ---
-EVAL_BATCH_SIZE      = 8         # Safe for 12 GB VRAM on 8K hermes_agent_traces_eval
+EVAL_BATCH_SIZE      = 16        # Safe on 32 GB in inference mode (no backward activations)
 EVAL_WORKERS         = NUM_WORKERS
-MAX_V4_EVAL_ROWS     = 2000      # Per-source cap on HF v4 *_eval splits (0 = full split)
-RUN_V3_3_EVAL        = True      # Also run frozen v3.3 Tier 1 & Tier 2 eval + export_v3_3_results.py
+MAX_V4_EVAL_ROWS     = 2000
+RUN_V3_3_EVAL        = True
 EVAL_V3_3_DIR        = str(PROJECT_ROOT / "data" / "eval_v3_3")
-ADV_LIMIT            = 500       # Adversarial cap matching v3.3 fair eval
+ADV_LIMIT            = 500
 
 # --- Output & Optional HF Hub Push ---
 EXPERIMENT_NAME      = "spancall_v4_modernbert_8k"
@@ -262,23 +262,26 @@ mask_builder = CandidateMaskBuilder(max_seq_len=MAX_SEQ_LEN, max_span_width=MAX_
 tensor_root = Path(TENSOR_DIR)
 tensor_root.mkdir(parents=True, exist_ok=True)
 
+MAX_POS = int(v4_cfg["optimization"].get("max_pos", 1))
+
 train_lines = []
 dev_by_source = {}
 pool_tools = []
 for src in DATA_SOURCES:
-    ds_tr = train_datasets[src].filter(lambda x: x["n_calls"] <= 1)
-    ds_dv = dev_datasets[src].filter(lambda x: x["n_calls"] <= 1)
+    # Match v3.3 softmax CE: keep 1-call rows only
+    ds_tr = train_datasets[src].filter(lambda x: x["n_calls"] == 1)
+    ds_dv = dev_datasets[src].filter(lambda x: x["n_calls"] == 1)
     tr_l = ds_tr["payload_json"]
     dv_l = ds_dv["payload_json"]
-    print(f"Source {src:<20} (1-call/abstain): train_rows={len(tr_l):6d} | dev_rows={len(dv_l):5d}")
+    print(f"Source {src:<20} (1-call): train_rows={len(tr_l):6d} | dev_rows={len(dv_l):5d}")
     train_lines.extend(tr_l)
     if dv_l:
         dev_by_source[f"dev_{src}"] = dv_l
-    for raw in tr_l[:2000]:
+    for raw in tr_l:
         pool_tools.extend(UnifiedSample.from_dict(json.loads(raw)).tools)
 
 pool = ToolPool(pool_tools, seed=SEED)
-print(f"Combined ToolPool size: {len(pool)} tools")
+print(f"Combined ToolPool size: {len(pool)} tools | MAX_POS={MAX_POS}")
 
 
 def _serialize_row(row):
@@ -291,22 +294,29 @@ def _tensorize_one(task):
         sample = UnifiedSample.from_dict(json.loads(line))
         if sample.n_calls > 1:
             return None, 0, "multi_call"
+        if sample.n_calls == 0:
+            return None, 0, "abstain_skipped"
+        ts_stats = {}
         row = tensorize_sample_lean(
             sample,
             tokenizer=tok,
             mask_builder=mask_builder,
             max_seq_len=MAX_SEQ_LEN,
             max_cands=MAX_CANDS,
-            tool_pool=pool,
-            pack_tools=PACK_TOOLS,
+            max_pos=MAX_POS,
+            stats=ts_stats,
+            tool_pool=pool if is_train else None,
+            pack_tools=PACK_TOOLS if is_train else 1,
             k_recent=64,
             context_budget_tokens=CONTEXT_BUDGET_TOK,
             jitter=is_train,
             jitter_seed=(SEED + i) if is_train else SEED,
-            jitter_min_tools=3,
-            include_abstain=True,
+            jitter_min_tools=1,
+            include_abstain=False,
         )
         if row is None:
+            if ts_stats.get("dropped_over_length"):
+                return None, 0, "dropped_over_length"
             return None, 0, "tensorize_none"
         if is_train and not has_positive_targets(row) and not bool(row.get("is_abstain", 0)):
             return None, 0, "no_positive_targets"
@@ -464,8 +474,6 @@ _rcfg = {
     "attn_implementation": ATTN_IMPLEMENTATION,
     "torch_dtype": TORCH_DTYPE,
     "resolve_mode": "two_step",
-    "tool_objective": "binary" if v4_cfg["optimization"].get("use_binary_tool_head") else "ce",
-    "tool_call_threshold": float(v4_cfg["optimization"].get("tool_call_threshold", 0.5)),
     "min_joint_margin": 0.02,
     "collapse_guard": True,
     "prevent_param_collapse": True,

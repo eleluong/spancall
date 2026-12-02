@@ -338,7 +338,7 @@ def _tensorize_abstain_sample(
     jitter_min_tools: int = 1,
     force_single_tool: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Tensorize a Stratum-A (no-call) row for BinaryToolHead negative supervision."""
+    """Tensorize a Stratum-A (no-call) row."""
     native_tools = list(sample.tools or [])
     if not native_tools:
         return None

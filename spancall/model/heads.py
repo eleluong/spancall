@@ -4,7 +4,6 @@ Ref: docs/heads.md §3, docs/mechanism.md §5.
 Covers:
 - BaseHead: ABC contract for all prediction heads
 - H1: ToolHead (softmax over ``<|tool|>``/``<|none|>`` anchors; shared 2-layer MLP)
-- H1-binary: BinaryToolHead (independent per-anchor sigmoid P(this tool is called))
 
 All heads subclass ``torch.nn.Module`` while preserving the ``BaseHead`` ABC
 contract. Notation: B = batch, L = sequence length, d = encoder hidden size,
@@ -63,46 +62,6 @@ class ToolHead(BaseHead, nn.Module):
         Returns:
             (B, T) logits.
         """
-        B, T, _ = tool_token_embeddings.shape
-        if cls_embedding is None:
-            cls = tool_token_embeddings.mean(dim=1, keepdim=True)
-        elif cls_embedding.dim() == 2:
-            cls = cls_embedding.unsqueeze(1)
-        else:
-            cls = cls_embedding
-        cls = cls.expand(B, T, -1)
-        inp = torch.cat([tool_token_embeddings, cls], dim=-1)  # (B, T, 2d)
-        return self.mlp(inp).squeeze(-1)  # (B, T)
-
-
-# --------------------------------------------------------------------------- #
-# H1-binary — Independent Per-Anchor Sigmoid Tool Head
-# --------------------------------------------------------------------------- #
-class BinaryToolHead(BaseHead, nn.Module):
-    """H1-binary — Per-anchor P(this tool is called), scored INDEPENDENTLY.
-
-    Same inputs and output shape as :class:`ToolHead` (``(B, T)`` one logit per
-    rendered ``<|tool|>`` anchor), so the two are directly comparable arms of the
-    same ablation. Only the objective differs: this head is trained with
-    ``binary_cross_entropy_with_logits`` against a one-hot of the called anchors
-    instead of a softmax cross-entropy.
-    """
-
-    def __init__(self, hidden_dim: int) -> None:
-        super().__init__()
-        self.hidden_dim = hidden_dim
-        self.mlp = nn.Sequential(
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, 1),
-        )
-
-    def forward(
-        self,
-        tool_token_embeddings: torch.Tensor,
-        cls_embedding: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Return per-anchor binary logits, ``(B, T)``."""
         B, T, _ = tool_token_embeddings.shape
         if cls_embedding is None:
             cls = tool_token_embeddings.mean(dim=1, keepdim=True)

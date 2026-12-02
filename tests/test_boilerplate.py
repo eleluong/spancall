@@ -37,7 +37,6 @@ class TestBoilerplateIntegrity(unittest.TestCase):
         from spancall.model import (
             BaseEncoder,
             BaseHead,
-            BinaryToolHead,
             CandidateMaskBuilder,
             SpanCallTransformerEncoder,
             ToolHead,
@@ -51,7 +50,6 @@ class TestBoilerplateIntegrity(unittest.TestCase):
         encoder = SpanCallTransformerEncoder(backbone=_DummyBackbone())
         self.assertEqual(encoder.model_name_or_path, "answerdotai/ModernBERT-large")
         self.assertTrue(issubclass(ToolHead, BaseHead))
-        self.assertTrue(issubclass(BinaryToolHead, BaseHead))
 
     def test_imports_lean_subpackage(self):
         from spancall.lean import (

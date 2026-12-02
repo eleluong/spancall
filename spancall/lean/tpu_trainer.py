@@ -387,7 +387,6 @@ class LeanTPUTrainer(LeanTrainer):
         use_amp: bool = True,
         mixed_precision: Optional[str] = None,
         tokenizer: Optional[Any] = None,
-        use_binary_tool_head: Optional[bool] = None,
         seq_buckets: Optional[Sequence[int]] = None,
         param_buckets: Sequence[int] = (8, 16, 32, 64),
         cand_buckets: Sequence[int] = (128, 256, 512, 1024),
@@ -425,7 +424,6 @@ class LeanTPUTrainer(LeanTrainer):
             use_amp=False,
             mixed_precision=mixed_precision,
             tokenizer=tokenizer,
-            use_binary_tool_head=use_binary_tool_head,
         )
 
         self.device = resolved_device  # type: ignore[assignment]
@@ -685,8 +683,6 @@ class LeanTPUTrainer(LeanTrainer):
                 "lr_head": self.lr_head,
                 "use_lora": bool(getattr(self, "lora_enabled", False)),
                 "lora_param_count": int(getattr(self, "lora_param_count", 0)),
-                "tool_objective": str(getattr(self.loss_container, "tool_objective", "ce")),
-                "use_binary_tool_head": bool(getattr(self, "use_binary_tool_head", False)),
                 "seq_buckets": list(self.seq_buckets),
                 "unique_compiled_shapes": len(getattr(self.collator, "observed_shapes", {})),
                 # Non-empty => the config under-specified a bucket ceiling and

@@ -7,7 +7,7 @@ Companion to [mechanism.md](mechanism.md) (§5 pointer head, §7 gate, §9 schem
 > [!IMPORTANT]
 > **Active Lean Architecture (`spancall/lean/` + `spancall/model/heads.py`):**
 > The production Lean model ([`LeanSpanCallModel`](../spancall/lean/model.py)) uses **two active heads** on top of the shared encoder:
-> 1. **H1 — Tool Selection Head:** [`ToolHead`](../spancall/model/heads.py) (softmax over packed `<|tool|>` + `<|none|>` anchors) or [`BinaryToolHead`](../spancall/model/heads.py) (independent per-anchor sigmoid BCE, `use_binary_tool_head=True`).
+> 1. **H1 — Tool Selection Head:** [`ToolHead`](../spancall/model/heads.py) (softmax cross-entropy over packed `<|tool|>` anchors).
 > 2. **H3 — Lean Pointer Head:** [`LeanPointerHead`](../spancall/lean/model.py) (0-indexed boundary-factorized span scorer over `C` valid candidates per parameter, with **no** learned abstain column `∅` so pointer training never collapses onto an abstain shortcut).
 >
 > Whole-call abstention is handled cleanly at serve time by H1's `<|none|>` / threshold gate, deterministic type casting & schema validation, and the W2 `min_joint_margin` posterior margin gate in [`LeanResolver`](../spancall/lean/resolver.py).
@@ -21,7 +21,7 @@ Companion to [mechanism.md](mechanism.md) (§5 pointer head, §7 gate, §9 schem
 ```mermaid
 flowchart TB
   X["Packed input X<br/>(T candidate tools + <|none|> + ctx + utterance + recent)"] --> ENC["Encoder H ∈ R^(L×d)"]
-  ENC --> H1["H1 ToolHead / BinaryToolHead<br/>which tool(s) fire or <|none|>"]
+  ENC --> H1["H1 ToolHead (Softmax)<br/>which tool(s) fire"]
   ENC --> H3["H3 LeanPointerHead<br/>0-indexed candidate span scores per param"]
   H1 & H3 --> DEC["LeanJointDecoder + StrictTypeCaster + Margin Gate"]
   DEC --> OUT["Full payload(s)  or  abstain → LLM"]
@@ -29,7 +29,7 @@ flowchart TB
 
 | # | Head | Implementation | Predicts | Used at inference by |
 | --- | --- | --- | --- | --- |
-| **H1** | **Tool (`ToolHead` / `BinaryToolHead`)** | [`spancall/model/heads.py`](../spancall/model/heads.py) | Which packed tool(s) fire, or `<|none|>` | Tool selection, multi-call emission, tool-confidence gate |
+| **H1** | **Tool (`ToolHead`)** | [`spancall/model/heads.py`](../spancall/model/heads.py) | Softmax distribution over packed `<|tool|>` anchors | Tool selection, multi-call emission, tool-confidence gate |
 | **H3** | **Lean Pointer (`LeanPointerHead`)** | [`spancall/lean/model.py`](../spancall/lean/model.py) | Distribution over `C` valid candidate spans per parameter | `LeanJointDecoder` equal-value aggregation + `joint_margin` |
 
 ---
@@ -61,20 +61,17 @@ utterance
 
 ## 3. Active Head Specifications
 
-Notation: `B` = batch size, `T` = packed tool anchors (including `<|none|>`), `K` = parameter anchors, `C` = candidate spans per parameter (`max_cands = 1024` in v3.3), `L` = sequence length ($L_{\max} = 4096$), `d` = encoder hidden size (`1024` for `ModernBERT-large`, read dynamically from the backbone config), `d_h` = head projection width (`head_dim = 256`), `W_max` = maximum span width (`16`).
+Notation: `B` = batch size, `T` = packed tool anchors, `K` = parameter anchors, `C` = candidate spans per parameter (`max_cands = 1024`), `L` = sequence length ($L_{\max} = 4096$ in v3.3, $8192$ in v4 ModernBERT-large, $16384$–$32768$ in v4 UltraBERT), `d` = encoder hidden size (`1024` for `ModernBERT-large` / `UltraBERT-380M`, read dynamically from the backbone config), `d_h` = head projection width (`head_dim = 256`), `W_max` = maximum span width (`16`).
 
-### 3.1 H1 — `ToolHead` (Softmax) and `BinaryToolHead` (Independent Sigmoid)
+### 3.1 H1 — `ToolHead` (Canonical Softmax)
 
-Both heads share the exact same input signature and architecture (`2d -> d -> 1` GELU MLP over `[H_{\tau_t}; H_{\text{CLS}}]`), producing `(B, T)` logits:
+A shared 2-layer GELU MLP (`2d -> d -> 1`) over `[H_{\tau_t}; H_{\text{CLS}}]`, producing `(B, T)` logits:
 
 $$u_{t} = w_{\text{tool}}^\top\,\text{GELU}(W[\,H_{\tau_t};H_{\text{CLS}}\,])$$
 
-- **`ToolHead` (default):**
+- **`ToolHead` (canonical in v3.3 & v4):**
   - Trained with masked cross-entropy (single-call) or multi-positive set-marginal cross-entropy (multi-call) in [`LeanLossContainer`](../spancall/lean/loss.py).
-  - At inference, scores are normalized via `softmax_t(u)`; gated by `call_min_prob` and `call_min_prob_ratio`.
-- **`BinaryToolHead` (`use_binary_tool_head=True`):**
-  - Trained with `binary_cross_entropy_with_logits` independently per anchor (`1` for called tool anchors, `0` for distractors and `<|none|>` on positive rows; `1` on `<|none|>` for abstain rows).
-  - Eliminates softmax competition between distractors and produces an absolute `P(called) = \sigma(u_t)` gated against `tool_call_threshold`.
+  - At inference, scores are normalized via `softmax_t(u)`; gated by `call_min_prob`, `call_min_prob_ratio`, and downstream `min_joint_margin`.
 
 ### 3.2 H3 — `LeanPointerHead` (Boundary-Factorized Candidate Span Scorer)
 
@@ -95,7 +92,7 @@ $$M(k, c) = \frac{q_k^\top (k_{\text{s}, i_c} + k_{\text{e}, j_c})}{\sqrt{d_h}} 
 
 $$\mathcal{L} = \lambda_{\text{ptr}}\,\mathcal{L}_{\text{ptr}} + \lambda_{\text{tool}}\,\mathcal{L}_{\text{tool}}$$
 
-Default weights: `\lambda_{\text{ptr}} = 1.0`, `\lambda_{\text{tool}} = 1.0`.
+Default v3.3 / v4 weights: `\lambda_{\text{ptr}} = 2.0`, `\lambda_{\text{tool}} = 0.2`, `max_pos = 1`, `pointer_focal_gamma = 1.0`, `multi_pos_slot_weight = 1.5`.
 In [`LeanTrainer`](../spancall/lean/trainer.py), `_MicroLossAccumulator` accumulates slot-weighted numerators and denominators (`sum(loss_sum) / sum(n_supervised)`) so logged `train_loss` and `eval_loss` are invariant to micro-batch bucketing.
 
 ---
@@ -104,6 +101,6 @@ In [`LeanTrainer`](../spancall/lean/trainer.py), `_MicroLossAccumulator` accumul
 
 The following heads from the original v1 exploration were removed from active code because empirical runs showed that coupling an in-head abstain logit (`M(\emptyset)`) with auxiliary abstain heads caused H3 to collapse onto abstention. Their concepts remain documented here as specification references if future versions subclass `BaseHead`:
 
-- **H2 (Call-Count Head):** superseded by multi-anchor selection in H1 (`max_calls`, `call_min_prob_ratio`, or sigmoid thresholding in `BinaryToolHead`).
+- **H2 (Call-Count Head):** superseded by multi-anchor selection in H1 (`max_calls`, `call_min_prob`, `call_min_prob_ratio`).
 - **H4 (Abstain-Reason Head):** 5-class diagnostic taxonomy (`OK`, `ABSENT`, `AMBIGUOUS`, `NEEDS_REASONING`, `OFF_WINDOW`). Keep the taxonomy enum in `spancall/data/align.py` for dataset alignment diagnostics, without training a separate head.
 - **H5–H8 (Source, List-Size, Swap/Exclusivity, Correctness):** spec-only extensions; swap exclusivity is handled deterministically in `LeanJointDecoder` (`Delta_joint`), and whole-call confidence gating is handled by `min_joint_margin` + H1 probability thresholds.

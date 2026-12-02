@@ -321,8 +321,6 @@ class LeanResolver(BaseResolver):
         min_confidence: Optional[float] = None,
         min_posterior: Optional[float] = None,
         min_joint_margin: Optional[float] = None,
-        tool_objective: str = "ce",
-        tool_call_threshold: float = 0.5,
         resolve_mode: str = "two_step",
         collapse_guard: bool = False,
         prevent_param_collapse: bool = False,
@@ -422,22 +420,6 @@ class LeanResolver(BaseResolver):
         self.min_joint_margin = (
             float(min_joint_margin) if min_joint_margin is not None else None
         )
-        # v2.1: which H1 head scores the anchors, and -- in binary mode -- the
-        # ABSOLUTE P(called) a tool must reach to be admitted.
-        #
-        # ``ce`` (default) keeps ``softmax`` + the existing ``call_min_prob``
-        # relative gate, so every stored prediction is reproducible.
-        # ``binary`` swaps in ``sigmoid`` over ``tool_head_binary``. The threshold
-        # is meaningful there in a way a softmax probability is not: sigmoid
-        # gives an absolute P(called), so 0.5 means "more likely called than
-        # not", whereas a softmax 0.5 just means "the biggest share of a
-        # distribution that always sums to 1" (over T=1 anchors it is exactly
-        # 1.0 for every row, which is why the CE gate could never use it).
-        obj = str(tool_objective or "ce").lower()
-        if obj not in ("ce", "binary"):
-            raise ValueError(f"tool_objective must be 'ce' or 'binary', got {tool_objective!r}")
-        self.tool_objective = obj
-        self.tool_call_threshold = float(tool_call_threshold)
         # Lean v3: ``two_step`` is the protocol, so it is the default. ``single_pass``
         # is retired but still constructible for reproducing pre-v3 numbers, which
         # must now be requested by name -- inheriting it by omission is the bug this
@@ -447,15 +429,6 @@ class LeanResolver(BaseResolver):
             raise ValueError(f"resolve_mode must be 'single_pass' or 'two_step', got {resolve_mode!r}")
         self.resolve_mode = rmode
         self.collapse_guard = bool(collapse_guard)
-        if self.tool_objective == "binary":
-            # Fail loudly at construction, not silently at serve time: a binary
-            # resolver with no binary head would fall back to the CE head and
-            # report a v2.1 arm that was never actually run.
-            if model is not None and getattr(model, "tool_head_binary", None) is None:
-                raise ValueError(
-                    "tool_objective='binary' requires a model exposing "
-                    "`tool_head_binary`; got a model without one."
-                )
         # T3: why the LAST ``_tool_scores`` call returned nothing. Eval reads this
         # to attribute an empty ``tool_scores`` row to a specific serve-side cause
         # (no anchors / anchor loss / class mismatch) instead of treating it as a
@@ -482,11 +455,9 @@ class LeanResolver(BaseResolver):
         """Build encoder + model + tokenizer from a YAML config and load weights.
 
         ``checkpoint_dir`` is a :meth:`LeanTrainer.save_checkpoint` directory.
-        Its ``provenance.json`` (when present) selects the H1 objective
-        (``tool_objective`` / ``use_binary_tool_head``) so binary weights are
-        never scored with a softmax. ``calib_thresholds_path`` is an optional
-        JSON object with a top-level ``min_joint_margin`` key (the W2 floor).
-        Explicit ``kwargs`` always win over config / provenance / calibration.
+        ``calib_thresholds_path`` is an optional JSON object with a top-level
+        ``min_joint_margin`` key (the W2 floor). Explicit ``kwargs`` always win
+        over config / calibration.
         """
         import json
 
@@ -526,13 +497,7 @@ class LeanResolver(BaseResolver):
             "call_min_prob_ratio": cfg.data.call_min_prob_ratio,
             "k_recent": cfg.data.recent.k_recent,
             "context_budget_tokens": cfg.data.recent.context_budget_tokens,
-            "tool_call_threshold": cfg.optimization.tool_call_threshold,
         }
-        prov_path = Path(checkpoint_dir) / "provenance.json"
-        if prov_path.exists():
-            prov = json.loads(prov_path.read_text(encoding="utf-8"))
-            if prov.get("tool_objective") in ("ce", "binary"):
-                opts["tool_objective"] = prov["tool_objective"]
         if calib_thresholds_path:
             calib = json.loads(Path(calib_thresholds_path).read_text(encoding="utf-8"))
             floor = calib.get("min_joint_margin") if isinstance(calib, dict) else None
@@ -622,14 +587,8 @@ class LeanResolver(BaseResolver):
                 "tool_scores": [],
                 "gated_hit": False,
                 "abstain_reason": "no_candidates",
-                "tool_objective": getattr(self, "tool_objective", "ce"),
-                "tool_call_threshold": None,
             }
         if len(candidate_schemas) == 1:
-            # Single-candidate short-circuit, identical in BOTH arms: with T == 1
-            # there is no competition to score, so neither a softmax nor a sigmoid
-            # adds information, and the binary threshold is deliberately NOT
-            # applied here. The gate only ever decides between competing anchors.
             return {
                 "tool_name": candidate_schemas[0].name,
                 "tool_idx": 0,
@@ -638,8 +597,6 @@ class LeanResolver(BaseResolver):
                 "tool_scores": [(candidate_schemas[0].name, 1.0)],
                 "gated_hit": True,
                 "abstain_reason": None,
-                "tool_objective": getattr(self, "tool_objective", "ce"),
-                "tool_call_threshold": None,
             }
         if self.model is None:
             return {
@@ -650,8 +607,6 @@ class LeanResolver(BaseResolver):
                 "tool_scores": [],
                 "gated_hit": False,
                 "abstain_reason": "no_model_loaded",
-                "tool_objective": getattr(self, "tool_objective", "ce"),
-                "tool_call_threshold": None,
             }
 
         eff_budget = self._residual_context_budget(candidate_schemas, utterance, now=now)
@@ -681,12 +636,6 @@ class LeanResolver(BaseResolver):
                 "gated_hit": False,
                 "abstain_reason": f"sanitize: {exc}",
                 "tool_scores_reason": "sanitize_error",
-                "tool_objective": getattr(self, "tool_objective", "ce"),
-                "tool_call_threshold": (
-                    float(self.tool_call_threshold)
-                    if getattr(self, "tool_objective", "ce") == "binary"
-                    else None
-                ),
             }
 
         choices = self._tool_scores(output, H, per_token)
@@ -702,12 +651,6 @@ class LeanResolver(BaseResolver):
                 # then say "anchor_loss:1of2" instead of blaming H1.
                 "abstain_reason": f"no_tool_scores:{self.last_tool_scores_reason}",
                 "tool_scores_reason": self.last_tool_scores_reason,
-                "tool_objective": getattr(self, "tool_objective", "ce"),
-                "tool_call_threshold": (
-                    float(self.tool_call_threshold)
-                    if getattr(self, "tool_objective", "ce") == "binary"
-                    else None
-                ),
             }
 
         winner_name, winner_p = choices[0]
@@ -716,28 +659,6 @@ class LeanResolver(BaseResolver):
             (idx for idx, s in enumerate(candidate_schemas) if s.name == winner_name),
             0,
         )
-        # v2.1 absolute-confidence gate. ONLY in binary mode: a softmax prob is
-        # relative, so thresholding it here would silently change the shipped
-        # behaviour and break comparability with stored predictions. In binary
-        # mode the score IS P(called) over this anchor, so below-threshold means
-        # "the model does not believe this tool was called", which is a real
-        # abstention rather than a close-race artefact.
-        if (
-            getattr(self, "tool_objective", "ce") == "binary"
-            and float(winner_p) < float(self.tool_call_threshold)
-        ):
-            return {
-                "tool_name": winner_name,
-                "tool_idx": winner_idx,
-                "tool_prob": float(winner_p),
-                "tool_margin": float(margin),
-                "tool_scores": choices,
-                "gated_hit": False,
-                "abstain_reason": "tool_below_threshold",
-                "tool_scores_reason": self.last_tool_scores_reason,
-                "tool_objective": getattr(self, "tool_objective", "ce"),
-                "tool_call_threshold": float(self.tool_call_threshold),
-            }
         return {
             "tool_name": winner_name,
             "tool_idx": winner_idx,
@@ -749,12 +670,6 @@ class LeanResolver(BaseResolver):
             # "ok" on the normal path; "anchor_loss:kofN" / "class_mismatch:..."
             # still yields scores but flags a degraded layout (T3).
             "tool_scores_reason": self.last_tool_scores_reason,
-            "tool_objective": getattr(self, "tool_objective", "ce"),
-            "tool_call_threshold": (
-                float(self.tool_call_threshold)
-                if getattr(self, "tool_objective", "ce") == "binary"
-                else None
-            ),
         }
 
     def try_resolve_candidates(
@@ -835,18 +750,9 @@ class LeanResolver(BaseResolver):
                 abstain_reason=reason,
                 error_reason=reason,
                 latency_ms=(time.perf_counter() - t0) * 1000,
-                # Provenance on the failure path too: a run that died before
-                # scoring still has to say WHICH objective it was attempting, or
-                # an all-errors ablation arm is unattributable.
                 features={
                     **ctx_features,
                     "context_overflow_seq": bool(is_overflow),
-                    "tool_objective": getattr(self, "tool_objective", "ce"),
-                    "tool_call_threshold": (
-                        float(self.tool_call_threshold)
-                        if getattr(self, "tool_objective", "ce") == "binary"
-                        else None
-                    ),
                 },
             )
         t_enc = time.perf_counter()
@@ -860,16 +766,6 @@ class LeanResolver(BaseResolver):
             "enc_ms": (time.perf_counter() - t_enc) * 1000,
             "tool_scores": dict(choices),
             "temperature": self.temperature,
-            # Provenance: an ablation arm must be identifiable from its own
-            # output. ``tool_scores`` is a softmax distribution in "ce" mode and a
-            # set of independent probabilities in "binary" mode, so the raw dict
-            # is not comparable without this label.
-            "tool_objective": getattr(self, "tool_objective", "ce"),
-            "tool_call_threshold": (
-                float(self.tool_call_threshold)
-                if getattr(self, "tool_objective", "ce") == "binary"
-                else None
-            ),
             # T3: same attribution as ``predict_tool`` so Part-2 and Part-3 can
             # never disagree about why H1 produced no distribution.
             "tool_scores_reason": self.last_tool_scores_reason,
@@ -890,26 +786,6 @@ class LeanResolver(BaseResolver):
 
         winner_name, winner_p = choices[0]
         winner = next((s for s in candidate_schemas if s.name == winner_name), candidate_schemas[0])
-
-        # v2.1 absolute-confidence gate. ONLY in binary mode: a sigmoid is an
-        # absolute P(called), so a fixed threshold is a real operating point. In
-        # "ce" mode the score is a softmax over T anchors with no such meaning,
-        # so this gate stays out of that path to keep the two arms comparable.
-        if (
-            getattr(self, "tool_objective", "ce") == "binary"
-            and float(winner_p) < float(self.tool_call_threshold)
-        ):
-            features["winner_prob"] = float(winner_p)
-            features["n_calls"] = 0
-            features["gated_tool_below_threshold"] = True
-            return LeanResolveResult(
-                hit=False,
-                status="abstain",
-                abstain_reason="tool_below_threshold",
-                error_reason="tool_below_threshold",
-                latency_ms=(time.perf_counter() - t0) * 1000,
-                features=features,
-            )
 
         # R0.4: decide how many calls to emit. The winner is always call 0. A
         # further call is admitted only if H1 gives its tool real probability --
@@ -1931,12 +1807,7 @@ class LeanResolver(BaseResolver):
         H: torch.Tensor,
         per_token: Sequence[Optional[Entry]],
     ) -> List[Tuple[str, float]]:
-        """H1 scores over ``<|tool|>`` anchors (bridge_text with e.tool != None), descending.
-
-        The score type follows ``tool_objective``: a softmax distribution over the
-        T rendered anchors in ``ce`` mode, an independent per-anchor ``sigmoid``
-        in ``binary`` mode. Both return one ``(name, score)`` pair per anchor in
-        descending order, which is all the top-1 contract needs.
+        """H1 softmax scores over ``<|tool|>`` anchors (bridge_text with e.tool != None), descending.
 
         T3: an empty return used to be indistinguishable from a real H1 result of
         "no anchors", so an eval row with ``tool_scores == []`` looked like a
@@ -1948,20 +1819,10 @@ class LeanResolver(BaseResolver):
         if self.model is None:
             self.last_tool_scores_reason = "no_model"
             return []
-        # v2.1: pick the head the SAME way the flag names it, and never fall
-        # back silently -- a binary resolver that quietly scored with the CE head
-        # would make the ablation report a result for a model that never ran.
-        _head = None
-        if getattr(self, "tool_objective", "ce") == "binary":
-            _head = getattr(self.model, "tool_head_binary", None)
-            if _head is None:
-                self.last_tool_scores_reason = "no_binary_tool_head"
-                return []
-        else:
-            _head = self.model.tool_head
-            if _head is None:
-                self.last_tool_scores_reason = "no_tool_head"
-                return []
+        _head = self.model.tool_head
+        if _head is None:
+            self.last_tool_scores_reason = "no_tool_head"
+            return []
 
         positions = [
             i
@@ -1992,13 +1853,7 @@ class LeanResolver(BaseResolver):
 
         with torch.no_grad():
             tl = _head(tool_h, cls_h)  # (1, n_tools)
-            if getattr(self, "tool_objective", "ce") == "binary":
-                # No softmax: each anchor's score is an independent P(called), so
-                # a confident distractor cannot suppress the correct tool. Sorting
-                # descending still yields a total order for the top-1 contract.
-                tp = torch.sigmoid(tl / max(self.temperature, 1e-6))
-            else:
-                tp = torch.softmax(tl / max(self.temperature, 1e-6), dim=-1)
+            tp = torch.softmax(tl / max(self.temperature, 1e-6), dim=-1)
 
         names = [t.name for t in output.tools]
         if int(tp.size(-1)) != len(names):
@@ -2127,8 +1982,6 @@ class LeanResolver(BaseResolver):
         """Batched equivalent of :meth:`predict_tool` with parallel CPU prep."""
         n = len(items)
         results: List[Optional[Dict[str, Any]]] = [None] * n
-        obj_mode = getattr(self, "tool_objective", "ce")
-        thresh_val = float(self.tool_call_threshold) if obj_mode == "binary" else None
 
         to_prep: List[Tuple[int, List[ToolDefinition], str, Optional[List[Dict[str, Any]]], Optional[Any]]] = []
         for idx, (cands, utt, rc, now) in enumerate(items):
@@ -2136,19 +1989,16 @@ class LeanResolver(BaseResolver):
                 results[idx] = {
                     "tool_name": None, "tool_idx": -1, "tool_prob": 0.0, "tool_margin": 0.0,
                     "tool_scores": [], "gated_hit": False, "abstain_reason": "no_candidates",
-                    "tool_objective": obj_mode, "tool_call_threshold": None,
                 }
             elif len(cands) == 1:
                 results[idx] = {
                     "tool_name": cands[0].name, "tool_idx": 0, "tool_prob": 1.0, "tool_margin": 1.0,
                     "tool_scores": [(cands[0].name, 1.0)], "gated_hit": True, "abstain_reason": None,
-                    "tool_objective": obj_mode, "tool_call_threshold": None,
                 }
             elif self.model is None:
                 results[idx] = {
                     "tool_name": None, "tool_idx": -1, "tool_prob": 0.0, "tool_margin": 0.0,
                     "tool_scores": [], "gated_hit": False, "abstain_reason": "no_model_loaded",
-                    "tool_objective": obj_mode, "tool_call_threshold": None,
                 }
             else:
                 to_prep.append((idx, cands, utt, rc, now))
@@ -2190,7 +2040,6 @@ class LeanResolver(BaseResolver):
                     "tool_name": None, "tool_idx": -1, "tool_prob": 0.0, "tool_margin": 0.0,
                     "tool_scores": [], "gated_hit": False, "abstain_reason": f"sanitize: {err}",
                     "tool_scores_reason": "sanitize_error",
-                    "tool_objective": obj_mode, "tool_call_threshold": thresh_val,
                 }
             else:
                 meta_by_idx[idx] = (cands, output, per_token)
@@ -2205,21 +2054,18 @@ class LeanResolver(BaseResolver):
                     "tool_scores": [], "gated_hit": False,
                     "abstain_reason": f"no_tool_scores:{self.last_tool_scores_reason}",
                     "tool_scores_reason": self.last_tool_scores_reason,
-                    "tool_objective": obj_mode, "tool_call_threshold": thresh_val,
                     "enc_ms": float(enc_ms),
                 }
                 return
             winner_name, winner_p = choices[0]
             margin = winner_p - (choices[1][1] if len(choices) > 1 else 0.0)
             winner_idx = next((i for i, s in enumerate(cands) if s.name == winner_name), 0)
-            gated_out = obj_mode == "binary" and float(winner_p) < float(self.tool_call_threshold)
             results[idx] = {
                 "tool_name": winner_name, "tool_idx": winner_idx,
                 "tool_prob": float(winner_p), "tool_margin": float(margin),
-                "tool_scores": choices, "gated_hit": not gated_out,
-                "abstain_reason": "tool_below_threshold" if gated_out else None,
+                "tool_scores": choices, "gated_hit": True,
+                "abstain_reason": None,
                 "tool_scores_reason": self.last_tool_scores_reason,
-                "tool_objective": obj_mode, "tool_call_threshold": thresh_val,
                 "enc_ms": float(enc_ms),
             }
 
@@ -2372,8 +2218,6 @@ class LeanResolver(BaseResolver):
         """Batched ``two_step`` E2E resolution across a list of candidate-tool samples."""
         n = len(items)
         results: List[Optional[LeanResolveResult]] = [None] * n
-        obj_mode = getattr(self, "tool_objective", "ce")
-        thresh_val = float(self.tool_call_threshold) if obj_mode == "binary" else None
 
         if self.model is None or self.tokenizer is None:
             return [
@@ -2438,9 +2282,7 @@ class LeanResolver(BaseResolver):
                     results[idx] = LeanResolveResult(
                         hit=False, status="abstain", abstain_reason=err, error_reason=err,
                         latency_ms=(time.perf_counter() - t0) * 1000,
-                        features={
-                            **ctx_f, "tool_objective": obj_mode, "tool_call_threshold": thresh_val,
-                        },
+                        features={**ctx_f},
                     )
                 else:
                     step1_meta[idx] = {
@@ -2475,8 +2317,6 @@ class LeanResolver(BaseResolver):
                     **s1_stages,
                     "tool_scores": dict(choices),
                     "temperature": self.temperature,
-                    "tool_objective": obj_mode,
-                    "tool_call_threshold": thresh_val,
                     "tool_scores_reason": self.last_tool_scores_reason,
                 }
                 if not choices:
@@ -2491,17 +2331,6 @@ class LeanResolver(BaseResolver):
                     )
                     return
                 winner_name, winner_p = choices[0]
-                if obj_mode == "binary" and float(winner_p) < float(self.tool_call_threshold):
-                    feats["winner_prob"] = float(winner_p)
-                    feats["n_calls"] = 0
-                    feats["gated_tool_below_threshold"] = True
-                    results[idx] = LeanResolveResult(
-                        hit=False, status="abstain",
-                        abstain_reason="tool_below_threshold", error_reason="tool_below_threshold",
-                        latency_ms=_stage_sum(s1_stages),
-                        features=feats,
-                    )
-                    return
                 admitted: List[Tuple[str, float]] = [(winner_name, float(winner_p))]
                 for name, p in choices[1:]:
                     if len(admitted) >= self.max_calls:

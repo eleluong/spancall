@@ -1,13 +1,7 @@
 """Unit tests for SpanCall Lean v2.4 bottleneck fixes (W1-W3)."""
 
 from types import SimpleNamespace
-import torch
 from spancall.lean.decode import LeanJointDecoder
-from spancall.lean.loss import (
-    LeanLossContainer,
-    _lean_tool_binary_supervision_count,
-    compute_lean_tool_loss_binary,
-)
 from spancall.model.masks import CandidateMaskBuilder
 
 
@@ -89,36 +83,9 @@ def test_decoder_prevents_cross_param_exact_span_collapse():
     assert {assign_r["side1"], assign_r["side2"]} == {3.0, 4.0}
 
 
-def test_binary_tool_loss_supervises_stratum_a_abstain_rows():
-    """abstain_mask=True rows must receive all-zero BCE supervision and count
-    toward the micro-average denominator."""
-    logits = torch.tensor([[2.0, -2.0], [2.0, 2.0]], dtype=torch.float32, requires_grad=True)
-    targets = torch.tensor([0, -1], dtype=torch.long)
-    abstain_mask = torch.tensor([False, True], dtype=torch.bool)
-
-    loss_without = compute_lean_tool_loss_binary(logits, targets, abstain_mask=None)
-    loss_with = compute_lean_tool_loss_binary(logits, targets, abstain_mask=abstain_mask)
-    assert loss_without is not None and loss_with is not None
-    # Row 1 has high positive logits (+2.0) against all-zero target, so loss_with > loss_without
-    assert float(loss_with.item()) > float(loss_without.item())
-
-    cnt = _lean_tool_binary_supervision_count(logits, targets, abstain_mask=abstain_mask)
-    assert int(cnt.item()) == 2
-
-    container = LeanLossContainer(lambda_pointer=1.0, lambda_tool_binary=1.0, tool_objective="binary")
-    out = container(
-        {"tool_binary_logits": logits},
-        {"tool_targets": targets, "abstain_mask": abstain_mask},
-    )
-    assert int(out["tool_binary_count"].item()) == 2
-    out["loss"].backward()
-    # Gradient on row 1 (abstain) should push both logits DOWN (positive grad on logits)
-    assert (logits.grad[1] > 0).all()
-
-
-def test_tensorize_abstain_sample_packs_distractors_and_trainer_retains(tmp_path):
-    """Stratum-A rows tensorized with include_abstain=True must pack distractors
-    from tool_pool and survive LeanTrainer.load_rows when use_binary_tool_head=True."""
+def test_tensorize_abstain_sample_packs_distractors_and_ce_trainer_filters(tmp_path):
+    """Stratum-A rows tensorized with include_abstain=True pack distractors
+    from tool_pool and are filtered out by LeanTrainer.load_rows."""
     import json
     from spancall.data.schema import ParameterSchema, ToolDefinition, UnifiedSample
     from spancall.lean.tensorize import ToolPool, tensorize_sample_lean
@@ -173,7 +140,6 @@ def test_tensorize_abstain_sample_packs_distractors_and_trainer_retains(tmp_path
     assert int(row["_n_tool_candidates"]) == 2
     assert stats.get("abstain_rows") == 1
 
-    # Verify LeanTrainer.load_rows keeps is_abstain=1 only when use_binary_tool_head=True
     p = tmp_path / "abstain.jsonl"
     serial = {
         k: (v.tolist() if hasattr(v, "tolist") else v)
@@ -181,16 +147,9 @@ def test_tensorize_abstain_sample_packs_distractors_and_trainer_retains(tmp_path
     }
     p.write_text(json.dumps(serial) + "\n")
 
-    dummy_trainer_bin = SimpleNamespace(
+    dummy_trainer = SimpleNamespace(
         config=SimpleNamespace(data_dir=str(tmp_path), data=None, seed=42),
-        use_binary_tool_head=True,
     )
-    dummy_trainer_ce = SimpleNamespace(
-        config=SimpleNamespace(data_dir=str(tmp_path), data=None, seed=42),
-        use_binary_tool_head=False,
-    )
-    rows_bin = LeanTrainer.load_rows(dummy_trainer_bin, "abstain")
-    rows_ce = LeanTrainer.load_rows(dummy_trainer_ce, "abstain")
-    assert len(rows_bin) == 1
+    rows_ce = LeanTrainer.load_rows(dummy_trainer, "abstain")
     assert len(rows_ce) == 0
 

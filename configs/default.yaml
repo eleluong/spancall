@@ -106,7 +106,6 @@ optimization:
   # v3.1: favor H3 pointer extraction over already-saturated H1 tool selection
   lambda_pointer: 2.0
   lambda_tool: 0.2
-  lambda_tool_binary: 0.2
   pointer_focal_gamma: 1.0
   multi_pos_slot_weight: 1.5
 

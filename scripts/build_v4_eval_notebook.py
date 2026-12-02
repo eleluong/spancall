@@ -56,7 +56,7 @@ CELLS: List[Dict[str, Any]] = [
         """# SpanCall **v4** — Comprehensive Evaluation Suite
 
 Standalone evaluation notebook for any SpanCall checkpoint (HF Hub repo ID or local directory — ModernBERT-8K, UltraBERT-32K, or v3.3):
-1. **Load Resolver & Inspect Config:** Loads the checkpoint via `spancall.hub.load_resolver` and prints `resolve_config.json` (backbone, `max_seq_len`, `tool_objective`, threshold, attention kernel, dtype).
+1. **Load Resolver & Inspect Config:** Loads the checkpoint via `spancall.hub.load_resolver` and prints `resolve_config.json` (backbone, `max_seq_len`, `resolve_mode`, attention kernel, dtype).
 2. **HF `v4` Held-Out Two-Step Eval:** Evaluates `hermes_agent_traces_eval`, `hermes_eval`, and `xlam_eval` (`Exact Call`, `Tool Acc`, `Param F1`, `Hit Rate`, `Prec@Hit`, `FalseHit@A`, `p50/p95` latency, stratified `F/A` breakdown, and 7-bucket error taxonomy).
 3. **Frozen `v3.3` Tier 1 & Tier 2 Fair Eval + LLM Parity Comparison + Audited Export:** Auto-builds `data/eval_v3_3/` from HF `v4` splits if missing, runs two-step SpanCall inference on all 10 splits, optionally runs (or reuses cached) OpenAI-compatible LLM baselines via `scripts/eval_llm_local.py`, and runs `scripts/export_v3_3_results.py` (`audit_report.md` with side-by-side SpanCall vs. LLM vs. Hybrid Fallback tables, `final_report.json`, CSV/LaTeX tables).
 4. **16-Task Extended τ-bench Agentic Eval:** Runs offline deterministic verification (`llm_only`, `router_schema`, `prefetch_router`, `shadow`) and optionally a live OpenAI-compatible LLM run (`RUN_TAU_LLM = True`).
@@ -197,8 +197,7 @@ resolver = load_resolver(
 )
 print(
     f"Loaded resolver | backbone={RESOLVE_CFG.get('backbone_name')} | "
-    f"max_seq_len={resolver.max_seq_len} | tool_objective={getattr(resolver, 'tool_objective', 'ce')} | "
-    f"threshold={getattr(resolver, 'tool_call_threshold', 0.5)}"
+    f"max_seq_len={resolver.max_seq_len} | resolve_mode={getattr(resolver, 'resolve_mode', 'two_step')}"
 )
 
 

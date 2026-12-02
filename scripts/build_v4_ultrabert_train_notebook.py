@@ -113,7 +113,7 @@ MAX_SEQ_LEN         = 16384     # Raise to 32768 on A100-80GB / H100 after Secti
 CONTEXT_BUDGET_TOK  = 12288
 ATTN_IMPLEMENTATION = "auto"    # "auto" | "flash_attention_2" | "sdpa" | "eager"
 TORCH_DTYPE         = "bf16"    # "bf16" | "fp16" | "fp32"
-PACK_TOOLS          = 12
+PACK_TOOLS          = 6         # Match v3.3 floor (keeps all native agent tools on hermes_agent_traces)
 MAX_SPAN_WIDTH      = 16
 MAX_CANDS           = 1024
 MAX_DEV_ROWS        = 2000      # Per-source cap on dev rows to keep tensorization & eval fast
@@ -246,23 +246,25 @@ tensor_root = Path(TENSOR_DIR)
 tensor_root.mkdir(parents=True, exist_ok=True)
 
 # Collect train & dev splits natively from Arrow datasets (zero local JSONL prep)
+MAX_POS = int(v4_cfg["optimization"].get("max_pos", 1))
+
 train_lines = []
 dev_by_source = {}
 pool_tools = []
 for src in DATA_SOURCES:
-    ds_tr = train_datasets[src].filter(lambda x: x["n_calls"] <= 1)
-    ds_dv = dev_datasets[src].filter(lambda x: x["n_calls"] <= 1)
+    ds_tr = train_datasets[src].filter(lambda x: x["n_calls"] == 1)
+    ds_dv = dev_datasets[src].filter(lambda x: x["n_calls"] == 1)
     tr_l = ds_tr["payload_json"]
     dv_l = ds_dv["payload_json"]
-    print(f"Source {src:<20} (1-call/abstain): train_rows={len(tr_l):6d} | dev_rows={len(dv_l):5d}")
+    print(f"Source {src:<20} (1-call): train_rows={len(tr_l):6d} | dev_rows={len(dv_l):5d}")
     train_lines.extend(tr_l)
     if dv_l:
         dev_by_source[f"dev_{src}"] = dv_l
-    for raw in tr_l[:2000]:
+    for raw in tr_l:
         pool_tools.extend(UnifiedSample.from_dict(json.loads(raw)).tools)
 
 pool = ToolPool(pool_tools, seed=SEED)
-print(f"Combined ToolPool size: {len(pool)} tools")
+print(f"Combined ToolPool size: {len(pool)} tools | MAX_POS={MAX_POS}")
 
 
 def _serialize_row(row):
@@ -275,22 +277,29 @@ def _tensorize_one(task):
         sample = UnifiedSample.from_dict(json.loads(line))
         if sample.n_calls > 1:
             return None, 0, "multi_call"
+        if sample.n_calls == 0:
+            return None, 0, "abstain_skipped"
+        ts_stats = {}
         row = tensorize_sample_lean(
             sample,
             tokenizer=tok,
             mask_builder=mask_builder,
             max_seq_len=MAX_SEQ_LEN,
             max_cands=MAX_CANDS,
-            tool_pool=pool,
-            pack_tools=PACK_TOOLS,
+            max_pos=MAX_POS,
+            stats=ts_stats,
+            tool_pool=pool if is_train else None,
+            pack_tools=PACK_TOOLS if is_train else 1,
             k_recent=64,
             context_budget_tokens=CONTEXT_BUDGET_TOK,
             jitter=is_train,
             jitter_seed=(SEED + i) if is_train else SEED,
-            jitter_min_tools=3,
-            include_abstain=True,
+            jitter_min_tools=1,
+            include_abstain=False,
         )
         if row is None:
+            if ts_stats.get("dropped_over_length"):
+                return None, 0, "dropped_over_length"
             return None, 0, "tensorize_none"
         if is_train and not has_positive_targets(row) and not bool(row.get("is_abstain", 0)):
             return None, 0, "no_positive_targets"
@@ -449,8 +458,6 @@ _rcfg = {
     "attn_implementation": ATTN_IMPLEMENTATION,
     "torch_dtype": TORCH_DTYPE,
     "resolve_mode": "two_step",
-    "tool_objective": "binary" if v4_cfg["optimization"].get("use_binary_tool_head") else "ce",
-    "tool_call_threshold": float(v4_cfg["optimization"].get("tool_call_threshold", 0.5)),
     "min_joint_margin": 0.02,
     "collapse_guard": True,
     "prevent_param_collapse": True,

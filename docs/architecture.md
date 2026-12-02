@@ -62,7 +62,7 @@ multi_span_tool_calling/
 │   ├── combine.py                 # Public one-call API: SpanCallLLM (6 policies), CombinePolicy, coerce_tools
 │   ├── hub.py                     # Safe Hub/local checkpoint loader (load_resolver, weights_only=True)
 │   ├── data/                      # §4 Shared ingestion (Hermes, xLAM), alignment, object flattening, splits
-│   ├── model/                     # §5.1 Shared encoder, candidate masks, BaseHead, ToolHead, BinaryToolHead
+│   ├── model/                     # §5.1 Shared encoder, candidate masks, BaseHead, ToolHead
 │   ├── train/                     # §5.2 Shared TrainingConfig + BaseTrainer / BaseCalibrator / CosineWarmupSchedule
 │   ├── infer/                     # §6.1 Shared BaseResolver / BaseResolveResult / BaseJointDecoder, StrictTypeCaster, clock
 │   ├── lean/                      # §5.3 & §6.2 Lean model, loss, tensorizer, trainer, exclusivity DFS decoder, two-step resolver
@@ -70,7 +70,9 @@ multi_span_tool_calling/
 │   └── eval/                      # §8 ToolCallEvaluator, llm_parity.py, hybrid_fill.py, ComparativeEvaluator, CostModel
 ├── scripts/                       # Thin CLIs (build_fair_eval_v3_3, eval_llm_local, eval_hybrid_fill, export_v3_3_results, etc.)
 ├── notebooks/
-│   └── spancall_lean_v3_3_train_eval.ipynb
+│   ├── spancall_lean_v3_3_train_eval.ipynb
+│   ├── spancall_v4_modernbert_8k_train.ipynb
+│   └── spancall_v4_ultrabert_32k_train.ipynb
 └── tests/                         # Unit & integration tests across template, data, lean, infer, agent, eval, v3.3 pipeline
 ```
 
@@ -143,7 +145,7 @@ flowchart LR
 | Module | Contract | Spec |
 | --- | --- | --- |
 | [encoder.py](../spancall/model/encoder.py) | `BaseEncoder`, `SpanCallTransformerEncoder`; registers marker special tokens | mechanism §3.2, §4 |
-| [heads.py](../spancall/model/heads.py) | `BaseHead` (ABC), `ToolHead` (H1 softmax over `<|tool|>`/`<|none|>`), `BinaryToolHead` (H1 independent per-anchor sigmoid BCE) | heads.md §3 |
+| [heads.py](../spancall/model/heads.py) | `BaseHead` (ABC), `ToolHead` (canonical H1 softmax CE over `<|tool|>` anchors) | heads.md §3 |
 | [masks.py](../spancall/model/masks.py) | `CandidateMaskBuilder`: P4 type pre-filter, R8 entry snapping, R9 enum masks, stratified candidate packing | mechanism §3.4, pipeline_io P4 |
 
 ### 5.2 Shared Training Config & Boilerplate (`spancall/train/`)
@@ -157,8 +159,8 @@ flowchart LR
 
 | Module | Contract |
 | --- | --- |
-| [model.py](../spancall/lean/model.py) | `LeanPointerHead` (0-indexed candidate span scorer over `(B, K, C)`, no abstain logit collapse), `LeanSpanCallModel` (`encoder` + `tool_head` / `binary_tool_head` + `pointer_head`) |
-| [loss.py](../spancall/lean/loss.py) | `LeanLossContainer`: multi-positive pointer cross-entropy (`PAD_INDEX = -1` ignored) + multi-call/single-call softmax or binary BCE tool loss |
+| [model.py](../spancall/lean/model.py) | `LeanPointerHead` (0-indexed candidate span scorer over `(B, K, C)`, no abstain logit collapse), `LeanSpanCallModel` (`encoder` + `tool_head` + `pointer_head`) |
+| [loss.py](../spancall/lean/loss.py) | `LeanLossContainer`: multi-positive pointer cross-entropy (`PAD_INDEX = -1` ignored) + multi-call/single-call softmax CE tool loss |
 | [tensorize.py](../spancall/lean/tensorize.py) | `tensorize_sample_lean`, `ToolPool` (`jitter_pack_tools`), `LeanBatchCollate` |
 | [trainer.py](../spancall/lean/trainer.py) | `LeanTrainer(BaseTrainer)`: length-bucketed micro-batching, slot-weighted `_MicroLossAccumulator`, differential LR + layerwise decay, optional LoRA, early stopping |
 
@@ -180,7 +182,7 @@ flowchart LR
 | Module | Contract |
 | --- | --- |
 | [decode.py](../spancall/lean/decode.py) | `LeanJointDecoder(BaseJointDecoder)`: equal-value probability aggregation (R4), top-K collapse, exclusivity-constrained DFS assignment + `joint_margin` |
-| [resolver.py](../spancall/lean/resolver.py) | `LeanResolver(BaseResolver)` + `LeanResolveResult(BaseResolveResult)`: single-pass multi-tool encoding reuse, softmax/sigmoid H1 gating (`call_min_prob`, `call_min_prob_ratio`, `tool_call_threshold`), `min_joint_margin` W2 gate, strict casting & schema validation |
+| [resolver.py](../spancall/lean/resolver.py) | `LeanResolver(BaseResolver)` + `LeanResolveResult(BaseResolveResult)`: two-step resolution (`T`-tool H1 softmax → `T=1` H3 focus), H1 gating (`call_min_prob`, `call_min_prob_ratio`), `min_joint_margin` W2 gate, strict casting & schema validation |
 | [eval_p1.py](../spancall/lean/eval_p1.py) | `eval_param_extraction_lean`: Part-1 retrieval-first metrics (`extraction_recall`, `extraction_precision`, `candidate_parity`, `exact_payload_match_F`, `tool_acc`) |
 | [diagnostics.py](../spancall/lean/diagnostics.py) | `run_diagnostics`, `analyze_predictions`, `audit_gt_offsets` |
 

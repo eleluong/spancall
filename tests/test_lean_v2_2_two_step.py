@@ -123,12 +123,10 @@ def test_resolver_defaults_to_two_step_not_the_retired_arm() -> None:
 def test_unpinned_resolver_resolves_in_two_step() -> None:
     """Behavioural proof, not just the attribute: the telemetry must show two_step."""
     model = _model()
-    model.tool_head_binary = _ConstantToolHead([5.0, -5.0])
+    model.tool_head = _ConstantToolHead([5.0, -5.0])
     r = LeanResolver(
         model=model,
         max_seq_len=512,
-        tool_objective="binary",
-        tool_call_threshold=0.5,
     )
     res = r.try_resolve_candidates(
         [_weather_schema(), _search_schema()],
@@ -142,12 +140,10 @@ def test_unpinned_resolver_resolves_in_two_step() -> None:
 
 def test_two_step_mode_rerenders_t1_and_preserves_step_clocks() -> None:
     model = _model()
-    model.tool_head_binary = _ConstantToolHead([5.0, -5.0])
+    model.tool_head = _ConstantToolHead([5.0, -5.0])
     r = LeanResolver(
         model=model,
         max_seq_len=512,
-        tool_objective="binary",
-        tool_call_threshold=0.5,
         resolve_mode="two_step",
     )
     res = r.try_resolve_candidates(
@@ -164,26 +160,6 @@ def test_two_step_mode_rerenders_t1_and_preserves_step_clocks() -> None:
     )
 
 
-def test_two_step_mode_abstains_at_step1_without_running_step2() -> None:
-    model = _model()
-    model.tool_head_binary = _ConstantToolHead([-4.0, -4.0])
-    r = LeanResolver(
-        model=model,
-        max_seq_len=512,
-        tool_objective="binary",
-        tool_call_threshold=0.5,
-        resolve_mode="two_step",
-    )
-    res = r.try_resolve_candidates(
-        [_weather_schema(), _search_schema()],
-        utterance="weather in Tokyo Japan",
-    )
-    assert res.hit is False
-    assert res.status == "abstain"
-    assert res.abstain_reason == "tool_below_threshold"
-    assert "step2_render_T" not in res.features
-
-
 # --------------------------------------------------------------------------- #
 # W0.1: tool-qualified parity spans in try_resolve_candidates
 # --------------------------------------------------------------------------- #
@@ -193,7 +169,7 @@ def test_e2e_tool_qualified_parity_spans_match_and_wrong_tool_isolation() -> Non
     model = _model()
     # Pick get_weather (index 0)
     model.tool_head = _ConstantToolHead([5.0, -5.0])
-    r = LeanResolver(model=model, max_seq_len=512, tool_objective="ce", resolve_mode="single_pass")
+    r = LeanResolver(model=model, max_seq_len=512, resolve_mode="single_pass")
     utt = "weather in Tokyo Japan"
     # "Tokyo" is at [11, 16)
     res_ok = r.try_resolve_candidates(

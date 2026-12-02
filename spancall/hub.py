@@ -118,7 +118,7 @@ def load_resolver(
         "collapse_guard": bool(cfg.get("collapse_guard", True)),
         "prevent_param_collapse": bool(cfg.get("prevent_param_collapse", True)),
     }
-    for k in ("max_calls", "call_min_prob", "call_min_prob_ratio", "tool_objective", "tool_call_threshold"):
+    for k in ("max_calls", "call_min_prob", "call_min_prob_ratio"):
         if k in cfg:
             opts[k] = cfg[k]
     opts.update(resolver_kwargs)

@@ -213,11 +213,11 @@ Input: the heads' raw outputs for one request + `meta`. Output: either `Hit(call
 
 Temperatures (optional post-hoc scaling, defaulting to `1.0` in [`LeanResolver`](../spancall/lean/resolver.py)) are applied to logits before softmax/sigmoid. All thresholds below refer to the resulting probabilities. Re-fit after any quantization or encoder change.
 
-## Q1. Tool Selection (`BinaryToolHead`)
+## Q1. Tool Selection (`ToolHead` Softmax)
 
-1. Each packed tool slot `t` outputs an independent tool-call probability `P(call_t)` via `BinaryToolHead` (see [`heads.md`](heads.md)).
-2. Tools with `P(call_t) < tool_call_threshold` are not fired. If no tool passes, return `no_tool` / abstain to the LLM.
-3. Duplicate tool+argument calls across slots are collapsed before emission.
+1. Each packed `<|tool|>` anchor `t` is scored by `ToolHead` and normalized via `softmax` to produce `P(tool = t)` (see [`heads.md`](heads.md)).
+2. The top tool(s) are gated by `call_min_prob` / `call_min_prob_ratio` (and `max_calls`). If no tool passes, return `no_tool` / abstain to the LLM.
+3. In two-step serving (`resolve_mode="two_step"`), Step 2 re-encodes a compact `T=1` focus prompt for the selected tool so the full candidate budget (`C <= 1024`) serves its parameters. Duplicate tool+argument calls across slots are collapsed before emission.
 
 ## Q2. Per-Parameter Decode (`LeanPointerHead`)
 

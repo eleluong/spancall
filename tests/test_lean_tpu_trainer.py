@@ -125,8 +125,7 @@ def test_tpu_batch_collate_static_shapes() -> None:
     assert collator.observed_shapes[(4, 64, 4, 16, 8)] == 1
 
 
-@pytest.mark.parametrize("use_binary_tool_head", [False, True])
-def test_padded_tpu_batch_loss_matches_unpadded(use_binary_tool_head: bool) -> None:
+def test_padded_tpu_batch_loss_matches_unpadded() -> None:
     """Padding B, L, K, C, T must not alter the training loss."""
     torch.manual_seed(0)
     enc = TinyDummyEncoder(hidden_dim=32)
@@ -138,23 +137,18 @@ def test_padded_tpu_batch_loss_matches_unpadded(use_binary_tool_head: bool) -> N
         _make_sample(seq_len=45, n_params=3, n_cands=8, n_tools=5, is_abstain=1),
     ]
     base_batch = LeanBatchCollate()(rows)
-    # Note: LeanLossContainer's binary tool loss computes pos_weight = (T - 1)
-    # from tool_logits.size(-1), so keep T matched to the batch max (5) here
-    # while padding B (2->4), L (45->64), K (3->8), C (8->16), P (2->4).
     tpu_batch = TPUBatchCollate(
         seq_buckets=(64, 128),
         param_buckets=(8,),
         cand_buckets=(16,),
-        tool_buckets=(5, 12),
+        tool_buckets=(8, 12),
         pos_buckets=(4,),
         pad_batch_size=4,
     )(rows)
 
     loss_fn = LeanLossContainer(
         lambda_pointer=2.0,
-        lambda_tool=0.3,
-        lambda_tool_binary=0.3,
-        tool_objective="binary" if use_binary_tool_head else "ce",
+        lambda_tool=0.2,
     )
 
     def _compute(b: dict) -> float:
@@ -171,10 +165,6 @@ def test_padded_tpu_batch_loss_matches_unpadded(use_binary_tool_head: bool) -> N
         tool_h = H.gather(1, t_pos_idx.unsqueeze(-1).expand(-1, -1, H.size(-1)))
         tl = model.tool_head(tool_h, cls_h).masked_fill(b["tool_positions"] < 0, -1e4)
         preds = {"span_logits": ptr["span_logits"], "tool_logits": tl}
-        if use_binary_tool_head:
-            preds["tool_binary_logits"] = model.tool_head_binary(tool_h, cls_h).masked_fill(
-                b["tool_positions"] < 0, -1e4
-            )
         targs = {
             "pointer_positives": t_pos,
             "tool_targets": b["tool_targets"],
@@ -217,10 +207,8 @@ def test_lean_tpu_trainer_end_to_end_cpu_dryrun(tmp_path: Path) -> None:
             min_lr_ratio=0.1,
             num_epochs=1,
             mixed_precision="bf16",
-            use_binary_tool_head=True,
             lambda_pointer=2.0,
-            lambda_tool=0.3,
-            lambda_tool_binary=0.3,
+            lambda_tool=0.2,
             restore_best_on_exit=True,
         ),
     )
@@ -280,7 +268,6 @@ def test_lean_tpu_trainer_xla_hooks_called() -> None:
             max_tokens_per_batch=256,
             optimizer="adamw",
             mixed_precision="fp32",
-            use_binary_tool_head=True,
         ),
     )
 
