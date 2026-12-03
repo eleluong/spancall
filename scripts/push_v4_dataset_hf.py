@@ -146,6 +146,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--batch-size", type=int, default=5000)
     ap.add_argument("--private", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Allow pushing even if one or more --sources have no local splits (otherwise aborts to avoid overwriting Hub splits).",
+    )
     args = ap.parse_args(argv)
 
     from datasets import DatasetDict, load_dataset
@@ -182,6 +187,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if not data_files:
             raise SystemExit(f"No non-empty JSONL splits found in {data_root}")
+
+        missing_sources = [
+            src for src in args.sources
+            if not any(k.startswith(f"{src}_") for k in data_files)
+        ]
+        if missing_sources and not args.allow_partial:
+            raise SystemExit(
+                f"Refusing to overwrite HF config `{args.config_name}` with missing source(s): "
+                f"{missing_sources}. Copy/link their JSONLs into {data_root} first, or pass --allow-partial."
+            )
 
         print(
             f"\nConverted {len(data_files)} splits, {total_rows:,} rows "

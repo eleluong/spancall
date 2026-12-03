@@ -132,7 +132,7 @@ TRUST_REMOTE_CODE    = None      # None = inherit from resolve_config.json (True
 # --- Evaluation Suites ---
 HF_DATASET_ID        = "convoicon/spancall"
 HF_DATASET_CONFIG    = "v4"
-V4_EVAL_SOURCES      = ["hermes_agent_traces", "hermes", "xlam"]
+V4_EVAL_SOURCES      = ["hermes", "xlam"]  # Add "hermes_agent_traces" if evaluating agentic traces
 MAX_V4_EVAL_ROWS     = 2000      # Per-source cap on HF v4 *_eval splits (0 = full split)
 
 RUN_V4_EVAL          = True      # Section 2: HF v4 held-out *_eval splits

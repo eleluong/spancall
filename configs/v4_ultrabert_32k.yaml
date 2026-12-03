@@ -1,7 +1,6 @@
-# SpanCall v4 — Long-Context Agentic Training Configuration (dmis-lab/UltraBERT-380M)
+# SpanCall v4 — Long-Context Training Configuration (dmis-lab/UltraBERT-380M)
 #
-# Prepares 16K–32K multi-turn trajectory training combining:
-# - lambda/hermes-agent-reasoning-traces (kimi + glm-5.1, unrolled multi-turn + post-tool stops)
+# Extends SpanCall v3.3's extractive data mix to a 16K–32K context window:
 # - NousResearch/hermes-function-calling-v1 (single/multi-turn + json mode)
 # - Salesforce/xlam-function-calling-60k (high-volume scalar/schema diversity)
 
@@ -11,7 +10,7 @@ experiment:
   output_dir: "results/v4_ultrabert"
 
 data:
-  fraction: 0.2
+  fraction: 1.0
   pack_tools: 6
   max_calls: 1
   call_min_prob: 0.25
@@ -20,16 +19,6 @@ data:
     k_recent: 64
     context_budget_tokens: 12288
   sources:
-    - name: "hermes_agent_traces"
-      hub_id: "lambda/hermes-agent-reasoning-traces"
-      configs:
-        - "kimi"
-        - "glm-5.1"
-      single_call_only: true
-      unroll_turns: true
-      include_stop_turns: true
-      max_rows_per_tool_output: 24
-      local_path: null
     - name: "hermes"
       hub_id: "NousResearch/hermes-function-calling-v1"
       configs:

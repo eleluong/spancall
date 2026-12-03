@@ -2,9 +2,9 @@
 """Build ``notebooks/spancall_v4_modernbert_8k_train.ipynb``.
 
 Apples-to-apples 8K training notebook on ``answerdotai/ModernBERT-large``
-matching ``notebooks/spancall_v4_ultrabert_32k_train.ipynb`` (same multi-turn
-data mix ``lambda/hermes-agent-reasoning-traces`` + ``hermes`` + ``xlam``,
-same seed, same evaluation).
+matching ``notebooks/spancall_v4_ultrabert_32k_train.ipynb`` (same v3.3
+extractive data mix ``hermes`` + ``xlam`` with 1:1 balancing, same seed,
+same evaluation, extended to native 8K context).
 
 Usage::
 
@@ -47,11 +47,11 @@ CELLS: List[Dict[str, Any]] = [
 
 Apples-to-apples comparison notebook against `spancall_v4_ultrabert_32k_train.ipynb`:
 1. **Backbone Compatibility & 1K–8K Scaling Probe:** Verifies `answerdotai/ModernBERT-large` (395M, native 8,192 window, `sdpa` / `flash_attention_2`, `bf16`) latency, VRAM, and gradient flow across `1024, 2048, 4096, 8192`.
-2. **Native HF Multi-Turn Data Mix (`convoicon/spancall`, config `v4`, `seed=42`):** Pulls pre-aligned `hermes_agent_traces` (`kimi` + `glm-5.1`) + `hermes` + `xlam` natively via `datasets.load_dataset` (Parquet/Arrow, no local JSONL prep), subsampling `train` to `DATA_FRACTION` (default `0.05`, tuned for 32 GB VRAM).
-3. **8K Tensorization:** Packs 1–6 candidate tools (floor, keeping all native agent tools) + up to 5,120 tokens of `<|ctx_recent|>` matching v3.3 dev/train tensorization (`max_pos=1`) and reports `p50 / p95 / max` sequence lengths and truncation counts.
-4. **Training (`LeanTrainer`):** Trains `ModernBERT-large` @ 8K in `bf16` with macro-averaged dev early stopping (`dev_hermes_agent_traces`, `dev_hermes`, `dev_xlam`).
+2. **Native HF Data Mix (`convoicon/spancall`, config `v4`, `seed=42`):** Pulls pre-aligned `hermes` + `xlam` natively via `datasets.load_dataset` (Parquet/Arrow, no local JSONL prep), matching v3.3 1:1 Hermes/xLAM balancing.
+3. **8K Tensorization:** Packs 1–6 candidate tools + up to 5,120 tokens of `<|ctx_recent|>` matching v3.3 dev/train tensorization (`max_pos=1`) and reports `p50 / p95 / max` sequence lengths and truncation counts.
+4. **Training (`LeanTrainer`):** Trains `ModernBERT-large` @ 8K in `bf16` with macro-averaged dev early stopping (`dev_hermes`, `dev_xlam`).
 5. **Agentic Verification:** Persists `resolve_config.json` and runs the 16-task extended τ-bench suite (`llm_only`, `router_schema`, `prefetch_router`, `shadow`).
-6. **Held-Out Two-Step Evaluation (HF `v4` + Frozen `v3.3`):** Evaluates `v4_resolver` on both the native HF `v4` `*_eval` splits (`hermes_agent_traces_eval`, `hermes_eval`, `xlam_eval`) and the frozen v3.3 Tier 1 & Tier 2 splits (`fair_*`, `full_*`, `ood_schema`, `ood_para`, `adversarial`) with `scripts/export_v3_3_results.py` (`audit_report.md`).
+6. **Held-Out Two-Step Evaluation (HF `v4` + Frozen `v3.3`):** Evaluates `v4_resolver` on both the native HF `v4` `*_eval` splits (`hermes_eval`, `xlam_eval`) and the frozen v3.3 Tier 1 & Tier 2 splits (`fair_*`, `full_*`, `ood_schema`, `ood_para`, `adversarial`) with `scripts/export_v3_3_results.py` (`audit_report.md`).
 7. **Hub Export & Results Archive:** Copies `MODEL_CARD.md`, optionally pushes to `convoicon/spancall-lean-v4-modernbert-8k`, and writes a `.tar.gz` results archive."""
     ),
     _md("## 0. Pull Code, Install Dependencies & Configure Run"),
@@ -127,13 +127,12 @@ MAX_SPAN_WIDTH       = 16
 MAX_CANDS            = 1024
 MAX_DEV_ROWS         = 2000
 
-# --- Data & Training Knobs (tuned for 32 GB VRAM, balanced v3.3 + 8K agentic mix) ---
+# --- Data & Training Knobs (tuned for 32 GB VRAM, v3.3 balanced mix @ 8K context) ---
 HF_DATASET_ID          = "convoicon/spancall"
 HF_DATASET_CONFIG      = "v4"
-DATA_SOURCES           = ["hermes_agent_traces", "hermes", "xlam"]
+DATA_SOURCES           = ["hermes", "xlam"]
 DATA_FRACTION          = 1.0       # Fallback fraction for sources not listed in SOURCE_FRACTIONS
 SOURCE_FRACTIONS       = {
-    "hermes_agent_traces": 0.15,   # ~30K long multi-turn agentic rows (avoids drowning Hermes/xLAM schema diversity)
     "hermes": 1.0,                 # 100% Hermes (~19K 1-call rows; upsampled 1:1 with xLAM when BALANCE_HERMES_TO_XLAM=True)
     "xlam": 1.0,                   # 100% xLAM (~69K 1-call rows)
 }
@@ -156,11 +155,10 @@ ADV_LIMIT              = 500
 
 # --- Output & Optional HF Hub Push ---
 EXPERIMENT_NAME        = "spancall_v4_modernbert_8k"
-_t_pct                 = int(round(SOURCE_FRACTIONS.get("hermes_agent_traces", DATA_FRACTION) * 100))
 _h_pct                 = int(round(SOURCE_FRACTIONS.get("hermes", DATA_FRACTION) * 100))
 _x_pct                 = int(round(SOURCE_FRACTIONS.get("xlam", DATA_FRACTION) * 100))
 _bal_tag               = "_bal" if BALANCE_HERMES_TO_XLAM else ""
-TENSOR_DIR             = str(PROJECT_ROOT / "data" / f"tensorized_v4_modernbert_8k_t{_t_pct}_h{_h_pct}_x{_x_pct}{_bal_tag}")
+TENSOR_DIR             = str(PROJECT_ROOT / "data" / f"tensorized_v4_modernbert_8k_h{_h_pct}_x{_x_pct}{_bal_tag}")
 RESULTS_DIR          = str(PROJECT_ROOT / "results" / "v4_modernbert_8k")
 HF_REPO_ID           = "convoicon/spancall-lean-v4-modernbert-8k"
 HF_PUSH_PRIVATE      = True
@@ -459,7 +457,7 @@ v4_cfg["optimization"]["early_stopping_agg"] = "macro_mean"
 v4_cfg.setdefault("training", {})
 v4_cfg["training"]["gradient_accumulation_steps"] = max(int(round(EFFECTIVE_BATCH / MICRO_BATCH_SIZE)), 1)
 v4_cfg["training"]["gradient_checkpointing"] = GRAD_CHECKPOINTING
-v4_cfg["training"]["eval_splits"] = EVAL_SPLITS or ["dev_hermes_agent_traces"]
+v4_cfg["training"]["eval_splits"] = EVAL_SPLITS or ["dev_hermes", "dev_xlam"]
 v4_cfg["training"]["eval_limit"] = 5000
 
 with open(COLAB_CFG_PATH, "w", encoding="utf-8") as fh:

@@ -1,8 +1,8 @@
 # SpanCall v4 — 8K Long-Context Training Configuration (answerdotai/ModernBERT-large)
 #
 # Apples-to-apples comparison arm against configs/v4_ultrabert_32k.yaml using
-# the identical multi-turn data mix (hermes_agent_traces + hermes + xlam),
-# seed=42, and training schedule on ModernBERT-large's native 8,192-token window.
+# the v3.3 extractive data mix (hermes + xlam), seed=42, and training schedule
+# extended to ModernBERT-large's native 8,192-token window.
 
 experiment:
   name: "spancall_v4_modernbert_8k"
@@ -10,7 +10,7 @@ experiment:
   output_dir: "results/v4_modernbert_8k"
 
 data:
-  fraction: 0.05
+  fraction: 1.0
   pack_tools: 6
   max_calls: 1
   call_min_prob: 0.25
@@ -19,16 +19,6 @@ data:
     k_recent: 64
     context_budget_tokens: 5120
   sources:
-    - name: "hermes_agent_traces"
-      hub_id: "lambda/hermes-agent-reasoning-traces"
-      configs:
-        - "kimi"
-        - "glm-5.1"
-      single_call_only: true
-      unroll_turns: true
-      include_stop_turns: true
-      max_rows_per_tool_output: 24
-      local_path: null
     - name: "hermes"
       hub_id: "NousResearch/hermes-function-calling-v1"
       configs:
