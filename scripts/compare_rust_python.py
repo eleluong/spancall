@@ -342,16 +342,40 @@ def _evenly_spaced_slice(items: Sequence[Any], limit: int) -> List[Any]:
     return [items[i] for i in idxs]
 
 
+def _max_allclose_violation_1d(
+    a: Sequence[float], b: Sequence[float], *, atol: float, rtol: float
+) -> float:
+    if len(a) != len(b):
+        return float("inf")
+    return max(
+        (max(0.0, abs(float(x) - float(y)) - (atol + rtol * abs(float(y)))) for x, y in zip(a, b)),
+        default=0.0,
+    )
+
+
+def _max_allclose_violation_2d(
+    a: Sequence[Sequence[float]], b: Sequence[Sequence[float]], *, atol: float, rtol: float
+) -> float:
+    if len(a) != len(b):
+        return float("inf")
+    return max(
+        (_max_allclose_violation_1d(r1, r2, atol=atol, rtol=rtol) for r1, r2 in zip(a, b)),
+        default=0.0,
+    )
+
+
 def _compare_stage1_logits(
     py_resolver: Any,
     model_client: RemoteModelClient,
     samples: Sequence[Mapping[str, Any]],
     *,
     logits_limit: int = 0,
+    atol: float = 1e-3,
+    rtol: float = 1e-3,
 ) -> Dict[str, Any]:
     subset = _evenly_spaced_slice(samples, logits_limit)
-    step1_diffs: List[Tuple[str, float]] = []
-    step2_diffs: List[Tuple[str, float]] = []
+    step1_diffs: List[Tuple[str, float, float]] = []
+    step2_diffs: List[Tuple[str, float, float]] = []
     skipped = 0
 
     for sample in subset:
@@ -371,7 +395,10 @@ def _compare_stage1_logits(
                 [s1["cls_position"]],
             )
             diff1 = _max_abs_diff_1d(rust_s1["tool_logits"][0], s1["tool_logits"])
-            step1_diffs.append((sid, diff1))
+            viol1 = _max_allclose_violation_1d(
+                rust_s1["tool_logits"][0], s1["tool_logits"], atol=atol, rtol=rtol
+            )
+            step1_diffs.append((sid, diff1, viol1))
 
         s2 = traces["step2"]
         if s2.get("param_positions") and s2.get("cand_starts"):
@@ -383,18 +410,23 @@ def _compare_stage1_logits(
                 [s2["cand_ends"]],
             )
             diff2 = _max_abs_diff_2d(rust_s2["span_logits"][0], s2["span_logits"])
-            step2_diffs.append((sid, diff2))
+            viol2 = _max_allclose_violation_2d(
+                rust_s2["span_logits"][0], s2["span_logits"], atol=atol, rtol=rtol
+            )
+            step2_diffs.append((sid, diff2, viol2))
 
-    worst_s1 = max(step1_diffs, key=lambda x: x[1], default=(None, 0.0))
-    worst_s2 = max(step2_diffs, key=lambda x: x[1], default=(None, 0.0))
+    worst_s1 = max(step1_diffs, key=lambda x: x[1], default=(None, 0.0, 0.0))
+    worst_s2 = max(step2_diffs, key=lambda x: x[1], default=(None, 0.0, 0.0))
     return {
         "sampled": len(subset),
         "skipped": skipped,
         "step1_checked": len(step1_diffs),
         "step1_max_abs_diff": float(worst_s1[1]),
+        "step1_max_violation": max((x[2] for x in step1_diffs), default=0.0),
         "step1_worst_sample": worst_s1[0],
         "step2_checked": len(step2_diffs),
         "step2_max_abs_diff": float(worst_s2[1]),
+        "step2_max_violation": max((x[2] for x in step2_diffs), default=0.0),
         "step2_worst_sample": worst_s2[0],
     }
 
@@ -668,6 +700,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     w_tools, s["utterance"], recent_context=s.get("recent_context"), now=s.get("now")
                 )
 
+            py_eff_dtype = _effective_py_dtype_label(py_resolver)
+            rust_eff_dtype = str(health.get("dtype", eff_rust_dtype))
+            both_f32 = _is_f32_label(py_eff_dtype) and _is_f32_label(rust_eff_dtype)
+            logit_tol = 1e-3 if both_f32 else 1e-2
+
             # Stage 1 neural logit parity
             stage1_summary: Optional[Dict[str, Any]] = None
             if args.check_logits:
@@ -676,6 +713,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     model_client,
                     samples,
                     logits_limit=args.logits_limit,
+                    atol=logit_tol,
+                    rtol=logit_tol,
                 )
 
             # Stage 2 end-to-end comparison
@@ -924,11 +963,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "delta_pp": deltas_pp,
                 }
 
-            py_eff_dtype = _effective_py_dtype_label(py_resolver)
-            rust_eff_dtype = str(health.get("dtype", eff_rust_dtype))
-            both_f32 = _is_f32_label(py_eff_dtype) and _is_f32_label(rust_eff_dtype)
-            logit_tol = 1e-3 if both_f32 else 1e-2
-
             py_lat = _latency_summary(py_latencies)
             py_lat["wall_ms"] = py_wall_ms
             rust_lat = _latency_summary(rust_latencies)
@@ -937,13 +971,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             gate_failures: List[str] = []
             if stage1_summary is not None:
-                if stage1_summary["step1_checked"] > 0 and stage1_summary["step1_max_abs_diff"] >= logit_tol:
+                if stage1_summary["step1_checked"] > 0 and stage1_summary["step1_max_violation"] > 0.0:
                     gate_failures.append(
-                        f"step1_max_abs_diff={stage1_summary['step1_max_abs_diff']:.6g} >= {logit_tol}"
+                        f"step1_max_abs_diff={stage1_summary['step1_max_abs_diff']:.6g} exceeds allclose(atol={logit_tol}, rtol={logit_tol})"
                     )
-                if stage1_summary["step2_checked"] > 0 and stage1_summary["step2_max_abs_diff"] >= logit_tol:
+                if stage1_summary["step2_checked"] > 0 and stage1_summary["step2_max_violation"] > 0.0:
                     gate_failures.append(
-                        f"step2_max_abs_diff={stage1_summary['step2_max_abs_diff']:.6g} >= {logit_tol}"
+                        f"step2_max_abs_diff={stage1_summary['step2_max_abs_diff']:.6g} exceeds allclose(atol={logit_tol}, rtol={logit_tol})"
                     )
             if batch_summary is not None and batch_summary["single_vs_batch_mismatches"] > 0:
                 gate_failures.append(

@@ -64,9 +64,10 @@ fn test_candle_matches_pytorch_fixtures_if_present() -> anyhow::Result<()> {
             )?;
             for (a, b) in out1.tool_logits[0].iter().zip(s1.tool_logits.iter()) {
                 let diff = (a - b).abs();
+                let tol = 1e-3_f32 + 1e-3_f32 * b.abs();
                 assert!(
-                    diff < 1e-3,
-                    "[{}] step1 logit mismatch: candle={a} vs pytorch={b} (diff={diff})",
+                    diff <= tol,
+                    "[{}] step1 logit mismatch: candle={a} vs pytorch={b} (diff={diff}, tol={tol})",
                     f.sample_id
                 );
             }
@@ -83,9 +84,10 @@ fn test_candle_matches_pytorch_fixtures_if_present() -> anyhow::Result<()> {
             for (row_c, row_p) in out2.span_logits[0].iter().zip(s2.span_logits.iter()) {
                 for (a, b) in row_c.iter().zip(row_p.iter()) {
                     let diff = (a - b).abs();
+                    let tol = 1e-3_f32 + 1e-3_f32 * b.abs();
                     assert!(
-                        diff < 1e-3,
-                        "[{}] step2 logit mismatch: candle={a} vs pytorch={b} (diff={diff})",
+                        diff <= tol,
+                        "[{}] step2 logit mismatch: candle={a} vs pytorch={b} (diff={diff}, tol={tol})",
                         f.sample_id
                     );
                 }

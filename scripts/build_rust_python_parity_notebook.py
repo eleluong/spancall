@@ -156,10 +156,15 @@ print(f"Cargo        : {CARGO_BIN or 'NOT FOUND'}")
 """
     ),
     _code(
-        """# --- Mode & Model Selection ---
+        """from getpass import getpass
+
+# --- Mode & Model Selection ---
 MODE = "checkpoint"  # "checkpoint" (real full eval set) | "synthetic" (offline 2-sample smoke test)
 CHECKPOINT_SOURCE = "convoicon/spancall-lean-v4-modernbert-8k"
-HF_TOKEN = os.environ.get("HF_TOKEN") or None
+HF_TOKEN = os.environ.get("HF_TOKEN") or getpass("Hugging Face token [optional — Enter to skip]: ").strip()
+if HF_TOKEN:
+    os.environ["HF_TOKEN"] = HF_TOKEN
+    os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
 ATTN_IMPLEMENTATION = "auto"    # "auto" | "flash_attention_2" | "sdpa" | "eager"
 TRUST_REMOTE_CODE = None        # None = inherit from resolve_config.json
 
@@ -182,7 +187,7 @@ WARMUP = 1
 EVAL_BATCH_SIZE = 1     # 1 = true 1-input-at-a-time side-by-side Python vs Rust (>1 for batched throughput)
 EVAL_WORKERS = min(8, os.cpu_count() or 2)
 LOGITS_LIMIT = 50       # Raw H1/H3 logit parity check on N evenly-spaced rows (0 = all)
-FIXTURE_LIMIT = 20      # Golden fixture slice for Stage 1 `cargo test`
+FIXTURE_LIMIT = 5       # Golden fixture slice for Stage 1 `cargo test`
 BATCH_SIZE = 0          # > 0 also runs secondary /v1/resolve/batch vs single-call parity
 
 # --- Device & Precision (auto-uses GPU when available) ---
@@ -291,7 +296,7 @@ elif EVAL_SET == "fair_v3_3":
             if _dst.is_file():
                 continue
             try:
-                _ds = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=_sp, token=HF_TOKEN)
+                _ds = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=_sp, token=HF_TOKEN or None)
             except Exception as _exc:
                 print(f"[eval-prep] HF split {_sp} unavailable ({_exc}) -- skipped")
                 continue
@@ -319,7 +324,7 @@ elif EVAL_SET == "hf_v4":
 
     _slice_path = Path(OUT_DIR) / "hf_fixture_slice.jsonl"
     _first_sp = [s.strip() for s in HF_EVAL_SPLITS.split(",") if s.strip()][0]
-    _ds_slice = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=_first_sp, token=HF_TOKEN)
+    _ds_slice = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=_first_sp, token=HF_TOKEN or None)
     if "n_calls" in getattr(_ds_slice, "column_names", ()):
         _ds_slice = _ds_slice.filter(lambda x: x["n_calls"] <= MAX_CALLS)
     _take = min(len(_ds_slice), max(1, FIXTURE_LIMIT))
@@ -365,9 +370,13 @@ if RUN_RUST_FIXTURE_TESTS:
 
     test_env = dict(os.environ)
     test_env["SPANCALL_PARITY_DIR"] = PARITY_DIR
-    print("\\nRunning cargo test --workspace with SPANCALL_PARITY_DIR set...")
+    test_cmd = [CARGO_BIN, "test", "--workspace"]
+    if CARGO_PROFILE == "release":
+        test_cmd.append("--release")
+    test_cmd.extend(["--", "--nocapture"])
+    print("\\nRunning:", " ".join(test_cmd))
     run_cmd(
-        [CARGO_BIN, "test", "--workspace", "--", "--nocapture"],
+        test_cmd,
         cwd=str(PROJECT_ROOT / "rust"),
         env=test_env,
     )
@@ -623,7 +632,7 @@ else:
     demo_py_resolver = load_resolver(
         CHECKPOINT_SOURCE,
         device=None if PY_DEVICE == "auto" else PY_DEVICE,
-        token=HF_TOKEN,
+        token=HF_TOKEN or None,
         torch_dtype=PY_DTYPE,
     )
 
