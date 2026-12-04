@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use candle_core::{DType, Device, Module, Result, Tensor, D};
 use candle_nn::{
-    embedding, linear_no_bias, ops::softmax, Embedding, LayerNorm, Linear, VarBuilder,
+    embedding, linear_no_bias, ops::softmax_last_dim, Embedding, LayerNorm, Linear, VarBuilder,
 };
 use serde::Deserialize;
 
@@ -42,6 +42,8 @@ struct RawModernBertConfig {
     local_rope_theta: Option<f64>,
     #[serde(default)]
     rope_parameters: Option<RopeParameters>,
+    #[serde(default)]
+    layer_types: Option<Vec<String>>,
 }
 
 fn default_global_every_n() -> usize {
@@ -64,6 +66,7 @@ pub struct ModernBertConfig {
     pub global_rope_theta: f64,
     pub local_attention: usize,
     pub local_rope_theta: f64,
+    pub layer_types: Option<Vec<String>>,
 }
 
 impl ModernBertConfig {
@@ -100,7 +103,17 @@ impl ModernBertConfig {
             global_rope_theta,
             local_attention: raw.local_attention,
             local_rope_theta,
+            layer_types: raw.layer_types,
         })
+    }
+
+    pub fn layer_uses_local_attention(&self, layer_id: usize) -> bool {
+        if let Some(ref types) = self.layer_types {
+            if let Some(t) = types.get(layer_id) {
+                return t == "sliding_attention";
+            }
+        }
+        layer_id % self.global_attn_every_n_layers != 0
     }
 }
 
@@ -132,14 +145,21 @@ impl RotaryEmbedding {
         })
     }
 
-    fn apply_rotary_emb_qkv(&self, q: &Tensor, k: &Tensor, seq_len: usize) -> Result<(Tensor, Tensor)> {
-        let orig_dtype = q.dtype();
+    /// Applies RoPE in F32 and returns `(q_f32, k_f32)` so the downstream
+    /// `Q @ K^T` attention score matmul stays in F32 without quantizing logits
+    /// to BF16 before softmax (matching PyTorch SDPA / FA2 internal accumulation).
+    fn apply_rotary_emb_qkv_f32(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        seq_len: usize,
+    ) -> Result<(Tensor, Tensor)> {
         let cos = self.cos.narrow(0, 0, seq_len)?.contiguous()?;
         let sin = self.sin.narrow(0, 0, seq_len)?.contiguous()?;
         let q_f32 = q.to_dtype(DType::F32)?.contiguous()?;
         let k_f32 = k.to_dtype(DType::F32)?.contiguous()?;
-        let q_embed = candle_nn::rotary_emb::rope(&q_f32, &cos, &sin)?.to_dtype(orig_dtype)?;
-        let k_embed = candle_nn::rotary_emb::rope(&k_f32, &cos, &sin)?.to_dtype(orig_dtype)?;
+        let q_embed = candle_nn::rotary_emb::rope(&q_f32, &cos, &sin)?;
+        let k_embed = candle_nn::rotary_emb::rope(&k_f32, &cos, &sin)?;
         Ok((q_embed, k_embed))
     }
 }
@@ -167,7 +187,8 @@ impl ModernBertAttention {
         })
     }
 
-    fn forward(&self, hidden_states: &Tensor, attention_mask: &Tensor) -> Result<Tensor> {
+    fn forward(&self, hidden_states: &Tensor, attention_mask: Option<&Tensor>) -> Result<Tensor> {
+        let orig_dtype = hidden_states.dtype();
         let (b, seq_len, d) = hidden_states.dims3()?;
         let qkv = hidden_states
             .contiguous()?
@@ -185,35 +206,37 @@ impl ModernBertAttention {
         let k = qkv.get(1)?;
         let v = qkv.get(2)?.contiguous()?;
 
-        let (q, k) = self.rotary_emb.apply_rotary_emb_qkv(&q, &k, seq_len)?;
+        let (q_f32, k_f32) = self.rotary_emb.apply_rotary_emb_qkv_f32(&q, &k, seq_len)?;
 
         let scale = (self.attention_head_size as f64).powf(-0.5);
-        let q = (q * scale)?;
-        let att = q.matmul(&k.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
-        let att = att.to_dtype(DType::F32)?.broadcast_add(attention_mask)?;
-        let att = softmax(&att, D::Minus1)?.to_dtype(hidden_states.dtype())?;
+        let q_f32 = (q_f32 * scale)?;
+        let mut att = q_f32.matmul(&k_f32.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
+        if let Some(mask) = attention_mask {
+            att = att.broadcast_add(mask)?;
+        }
+        let att = softmax_last_dim(&att.contiguous()?)?.to_dtype(orig_dtype)?;
         let xs = att.matmul(&v)?;
         let xs = xs.transpose(1, 2)?.contiguous()?.reshape((b, seq_len, d))?;
         xs.apply(&self.proj)
     }
 }
 
-/// Computes bias-free LayerNorm in F32 (matching PyTorch CUDA `F.layer_norm`
-/// internal accumulation) and casts back to the activation dtype.
-struct F32LayerNorm(LayerNorm);
+/// Bias-free LayerNorm backed by Candle's single fused `ops::layer_norm` kernel
+/// (which requires `bias.is_some()` and accumulates mean/var in F32 internally).
+/// Passing a pre-allocated zero bias avoids the ~12-kernel unfused fallback.
+struct FusedNoBiasLayerNorm(LayerNorm);
 
-impl F32LayerNorm {
+impl FusedNoBiasLayerNorm {
     fn load(size: usize, eps: f64, vb: VarBuilder) -> Result<Self> {
-        let weight = vb.get(size, "weight")?.to_dtype(DType::F32)?;
-        Ok(Self(LayerNorm::new_no_bias(weight, eps)))
+        let weight = vb.get(size, "weight")?;
+        let zero_bias = Tensor::zeros(size, weight.dtype(), weight.device())?;
+        Ok(Self(LayerNorm::new(weight, zero_bias, eps)))
     }
 }
 
-impl Module for F32LayerNorm {
+impl Module for FusedNoBiasLayerNorm {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let orig_dtype = xs.dtype();
-        let xs_f32 = xs.to_dtype(DType::F32)?;
-        self.0.forward(&xs_f32)?.to_dtype(orig_dtype)
+        self.0.forward(&xs.contiguous()?)
     }
 }
 
@@ -248,8 +271,8 @@ impl Module for ModernBertMLP {
 struct ModernBertLayer {
     attn: ModernBertAttention,
     mlp: ModernBertMLP,
-    attn_norm: Option<F32LayerNorm>,
-    mlp_norm: F32LayerNorm,
+    attn_norm: Option<FusedNoBiasLayerNorm>,
+    mlp_norm: FusedNoBiasLayerNorm,
     uses_local_attention: bool,
 }
 
@@ -263,7 +286,7 @@ impl ModernBertLayer {
         let attn = ModernBertAttention::load(vb.pp("attn"), config, rotary_emb)?;
         let mlp = ModernBertMLP::load(vb.pp("mlp"), config)?;
         let attn_norm = if vb.contains_tensor("attn_norm.weight") {
-            Some(F32LayerNorm::load(
+            Some(FusedNoBiasLayerNorm::load(
                 config.hidden_size,
                 config.layer_norm_eps,
                 vb.pp("attn_norm"),
@@ -271,7 +294,7 @@ impl ModernBertLayer {
         } else {
             None
         };
-        let mlp_norm = F32LayerNorm::load(
+        let mlp_norm = FusedNoBiasLayerNorm::load(
             config.hidden_size,
             config.layer_norm_eps,
             vb.pp("mlp_norm"),
@@ -288,8 +311,8 @@ impl ModernBertLayer {
     fn forward(
         &self,
         xs: &Tensor,
-        global_attention_mask: &Tensor,
-        local_attention_mask: &Tensor,
+        global_attention_mask: Option<&Tensor>,
+        local_attention_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
         let residual = xs.clone();
         let xs = match &self.attn_norm {
@@ -297,24 +320,19 @@ impl ModernBertLayer {
             None => xs.clone(),
         };
         let attention_mask = if self.uses_local_attention {
-            global_attention_mask.broadcast_add(local_attention_mask)?
+            local_attention_mask
         } else {
-            global_attention_mask.clone()
+            global_attention_mask
         };
-        let xs = (self.attn.forward(&xs, &attention_mask)? + residual)?;
+        let xs = (self.attn.forward(&xs, attention_mask)? + residual)?;
         let mlp_out = xs.apply(&self.mlp_norm)?.apply(&self.mlp)?;
         xs + mlp_out
     }
 }
 
-fn prepare_4d_attention_mask(mask: &Tensor) -> Result<Tensor> {
-    let bsz = mask.dim(0)?;
-    let src_len = mask.dim(1)?;
-    let expanded = mask
-        .unsqueeze(1)?
-        .unsqueeze(2)?
-        .expand((bsz, 1, src_len, src_len))?
-        .to_dtype(DType::F32)?;
+/// Key-side padding bias `[B, 1, 1, L]` in F32 (`0.0` for keep, `-1e4` for pad).
+fn prepare_key_padding_mask(mask: &Tensor) -> Result<Tensor> {
+    let expanded = mask.unsqueeze(1)?.unsqueeze(2)?.to_dtype(DType::F32)?;
     let inverted = (1.0 - expanded)?;
     inverted * (-1e4_f64)
 }
@@ -339,9 +357,9 @@ const MAX_LOCAL_MASK_CACHE_ENTRIES: usize = 16;
 
 pub struct ModernBertEncoder {
     word_embeddings: Embedding,
-    norm: F32LayerNorm,
+    norm: FusedNoBiasLayerNorm,
     layers: Vec<ModernBertLayer>,
-    final_norm: F32LayerNorm,
+    final_norm: FusedNoBiasLayerNorm,
     local_attention_size: usize,
     hidden_size: usize,
     max_position_embeddings: usize,
@@ -365,7 +383,7 @@ impl ModernBertEncoder {
             config.hidden_size,
             root.pp("embeddings.tok_embeddings"),
         )?;
-        let norm = F32LayerNorm::load(
+        let norm = FusedNoBiasLayerNorm::load(
             config.hidden_size,
             config.layer_norm_eps,
             root.pp("embeddings.norm"),
@@ -384,7 +402,7 @@ impl ModernBertEncoder {
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for layer_id in 0..config.num_hidden_layers {
-            let layer_uses_local_attention = layer_id % config.global_attn_every_n_layers != 0;
+            let layer_uses_local_attention = config.layer_uses_local_attention(layer_id);
             layers.push(ModernBertLayer::load(
                 root.pp(format!("layers.{layer_id}")),
                 &config,
@@ -397,7 +415,7 @@ impl ModernBertEncoder {
             )?);
         }
 
-        let final_norm = F32LayerNorm::load(
+        let final_norm = FusedNoBiasLayerNorm::load(
             config.hidden_size,
             config.layer_norm_eps,
             root.pp("final_norm"),
@@ -460,11 +478,117 @@ impl SpanCallEncoder for ModernBertEncoder {
         let mut xs = input_ids
             .apply(&self.word_embeddings)?
             .apply(&self.norm)?;
-        let global_attention_mask = prepare_4d_attention_mask(attention_mask)?;
-        let local_attention_mask = self.local_attention_mask(seq_len)?;
+
+        // Check whether any padding token exists so unpadded calls skip mask adds.
+        let has_padding = attention_mask
+            .to_dtype(DType::U32)?
+            .to_vec2::<u32>()?
+            .iter()
+            .any(|row| row.iter().any(|&v| v == 0));
+
+        let global_mask = if has_padding {
+            Some(prepare_key_padding_mask(attention_mask)?)
+        } else {
+            None
+        };
+
+        let needs_sliding = seq_len > self.local_attention_size / 2 + 1;
+        let local_mask = match (&global_mask, needs_sliding) {
+            (Some(gm), true) => Some(gm.broadcast_add(&self.local_attention_mask(seq_len)?)?),
+            (Some(gm), false) => Some(gm.clone()),
+            (None, true) => Some(self.local_attention_mask(seq_len)?),
+            (None, false) => None,
+        };
+
         for layer in &self.layers {
-            xs = layer.forward(&xs, &global_attention_mask, &local_attention_mask)?;
+            xs = layer.forward(&xs, global_mask.as_ref(), local_mask.as_ref())?;
         }
         xs.apply(&self.final_norm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_nn::VarMap;
+
+    #[test]
+    fn test_modernbert_config_parses_layer_types() {
+        let cfg_json = r#"{
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "intermediate_size": 64,
+            "max_position_embeddings": 128,
+            "local_attention": 8,
+            "layer_types": ["full_attention", "sliding_attention", "full_attention", "sliding_attention"]
+        }"#;
+        let cfg = ModernBertConfig::from_json_str(cfg_json).unwrap();
+        assert!(!cfg.layer_uses_local_attention(0));
+        assert!(cfg.layer_uses_local_attention(1));
+        assert!(!cfg.layer_uses_local_attention(2));
+        assert!(cfg.layer_uses_local_attention(3));
+    }
+
+    #[test]
+    fn test_modernbert_padding_invariance() -> anyhow::Result<()> {
+        let dev = Device::Cpu;
+        let cfg_json = r#"{
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "intermediate_size": 64,
+            "max_position_embeddings": 128,
+            "local_attention": 8,
+            "global_attn_every_n_layers": 2
+        }"#;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
+        // Pre-populate deterministic weights by loading once (VarMap auto-initialises).
+        let enc = ModernBertEncoder::load(vb, cfg_json)?;
+
+        let seqs: Vec<Vec<u32>> = vec![
+            (1..=12).collect(),
+            (5..25).collect(),
+            (2..9).collect(),
+        ];
+        let max_l = seqs.iter().map(|s| s.len()).max().unwrap();
+
+        // Single-item B=1 reference outputs.
+        let mut singles: Vec<Vec<Vec<f32>>> = Vec::new();
+        for s in &seqs {
+            let ids = Tensor::from_vec(s.clone(), (1, s.len()), &dev)?;
+            let mask = Tensor::ones((1, s.len()), DType::U32, &dev)?;
+            let h = enc.forward(&ids, &mask)?.to_vec3::<f32>()?;
+            singles.push(h.into_iter().next().unwrap());
+        }
+
+        // Batched B=3 right-padded to max_l.
+        let mut flat_ids = vec![0u32; seqs.len() * max_l];
+        let mut flat_mask = vec![0u32; seqs.len() * max_l];
+        for (bi, s) in seqs.iter().enumerate() {
+            flat_ids[bi * max_l..bi * max_l + s.len()].copy_from_slice(s);
+            flat_mask[bi * max_l..bi * max_l + s.len()].fill(1);
+        }
+        let ids_b = Tensor::from_vec(flat_ids, (seqs.len(), max_l), &dev)?;
+        let mask_b = Tensor::from_vec(flat_mask, (seqs.len(), max_l), &dev)?;
+        let h_batch = enc.forward(&ids_b, &mask_b)?.to_vec3::<f32>()?;
+
+        for (bi, s) in seqs.iter().enumerate() {
+            for ti in 0..s.len() {
+                for di in 0..32 {
+                    let diff = (h_batch[bi][ti][di] - singles[bi][ti][di]).abs();
+                    assert!(
+                        diff < 1e-4,
+                        "padding drift at row={bi} tok={ti} dim={di}: batch={} single={} diff={diff}",
+                        h_batch[bi][ti][di],
+                        singles[bi][ti][di]
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

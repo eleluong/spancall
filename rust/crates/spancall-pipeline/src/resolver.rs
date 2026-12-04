@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Instant;
 use thiserror::Error;
 
-use spancall_model::{SpanCallEngine, Step2Row};
+use spancall_model::{SpanCallEngine, Step1Row, Step2Row};
 
 use crate::cast::{unflatten_args, SchemaValidator, StrictTypeCaster};
 use crate::context::{residual_context_budget, select_recent_context};
@@ -350,20 +350,528 @@ impl RustResolver {
             .get("enc_ms")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
+        let step2_heads = res
+            .features
+            .get("heads_ms")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
         res.latency_ms += pre_ms + step1.enc_ms + step1.heads_ms;
         res.features.extend(ctx_feats);
         res.features.insert("resolve_mode".into(), json!("two_step"));
         res.features.insert("step1_pre_ms".into(), json!(pre_ms));
         res.features.insert("step1_enc_ms".into(), json!(step1.enc_ms));
+        res.features.insert("step1_heads_ms".into(), json!(step1.heads_ms));
         res.features.insert("step2_pre_ms".into(), json!(step2_pre));
         res.features.insert("step2_enc_ms".into(), json!(step2_enc));
+        res.features.insert("step2_heads_ms".into(), json!(step2_heads));
         res.features.insert("pre_ms".into(), json!(pre_ms + step2_pre));
         res.features.insert("enc_ms".into(), json!(step1.enc_ms + step2_enc));
+        res.features.insert("heads_ms".into(), json!(step1.heads_ms + step2_heads));
+        res.features.insert("stage_sum_ms".into(), json!(res.latency_ms));
         res.features.insert("tool_scores".into(), Value::Object(tool_scores_map));
         res.features.insert("winner_prob".into(), json!(winner_p));
         res.features.insert("n_calls".into(), json!(calls.len()));
         res.calls = calls;
         res
+    }
+
+    /// Batched two-step resolution across multiple requests.
+    ///
+    /// Mirrors Python's `LeanResolver.resolve_candidates_batch`:
+    /// - Phase 1: prepares all multi-tool (`tools.len() >= 2`) Step-1 inputs,
+    ///   length-sorts and packs them into `max_tokens_per_batch` buckets, and
+    ///   runs one `forward_step1_ragged` per bucket.
+    /// - Phase 2: prepares all single-tool requests plus all admitted calls from
+    ///   Phase 1, length-sorts and packs them into `max_tokens_per_batch`
+    ///   buckets, and runs one `forward_step2_ragged` per bucket.
+    /// - Phase 3: decodes and merges per-request results in input order.
+    pub fn resolve_batch(&self, requests: &[ResolveRequest]) -> Vec<LeanResolveResult> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        if requests.len() == 1 {
+            return vec![self.resolve(&requests[0])];
+        }
+
+        let rc = &self.engine.resolve_config;
+        let max_seq_len = rc.max_seq_len;
+        let max_tokens = rc.max_tokens_per_batch.max(1);
+        let pad_id = rc.pad_token_id;
+
+        let mut results: Vec<Option<LeanResolveResult>> = (0..requests.len()).map(|_| None).collect();
+        let mut single_indices: Vec<usize> = Vec::new();
+        let mut multi_indices: Vec<usize> = Vec::new();
+
+        for (idx, req) in requests.iter().enumerate() {
+            if req.tools.is_empty() {
+                let mut r = LeanResolveResult::abstain("no_candidates", 0.0);
+                r.features.insert("n_candidates".into(), json!(0));
+                r.features.insert("empty_candidates".into(), json!(true));
+                r.features.insert("resolve_mode".into(), json!("two_step"));
+                results[idx] = Some(r);
+            } else if req.tools.len() == 1 {
+                single_indices.push(idx);
+            } else {
+                multi_indices.push(idx);
+            }
+        }
+
+        // ---------------- Phase 1: Batched Step 1 (multi-tool requests) ----------------
+        struct PreparedStep1 {
+            req_idx: usize,
+            ids: Vec<u32>,
+            tool_positions: Vec<i64>,
+            sel_recent: Vec<crate::schema::RecentRow>,
+            ctx_feats: HashMap<String, Value>,
+            pre_ms: f64,
+            t0: Instant,
+        }
+
+        struct Step1Meta {
+            sel_recent: Vec<crate::schema::RecentRow>,
+            ctx_feats: HashMap<String, Value>,
+            pre_ms: f64,
+            enc_ms: f64,
+            heads_ms: f64,
+            tool_scores_map: serde_json::Map<String, Value>,
+            winner_p: f64,
+            admitted: Vec<(String, f64)>,
+        }
+
+        let mut s1_preps: Vec<PreparedStep1> = Vec::with_capacity(multi_indices.len());
+        for &idx in &multi_indices {
+            let req = &requests[idx];
+            let t0 = Instant::now();
+            let eff_budget = residual_context_budget(
+                &req.tools,
+                &req.utterance,
+                req.now.as_deref(),
+                max_seq_len,
+                rc.context_budget_tokens,
+                Some(&self.tokenizer),
+            );
+            let (sel_recent, mut ctx_feats) = select_recent_context(
+                &req.recent_context,
+                &req.tools,
+                rc.k_recent,
+                eff_budget,
+                Some(&self.tokenizer),
+                12,
+            );
+            let (now_date, now_fallback) = parse_date(req.now.as_deref());
+            if now_fallback {
+                ctx_feats.insert("now_fallback".into(), json!(true));
+                tracing::warn!(
+                    now = ?req.now,
+                    "failed to parse `now`; relative dates resolved against the fallback epoch"
+                );
+            }
+            let output1 = match build_input_multi(&req.tools, &req.utterance, &sel_recent, now_date) {
+                Ok(o) => o,
+                Err(e) => {
+                    let mut r = LeanResolveResult::abstain(format!("sanitize: {e}"), elapsed_ms(t0));
+                    r.features.extend(ctx_feats);
+                    results[idx] = Some(r);
+                    continue;
+                }
+            };
+            let (ids1, per_tok1, _off1) =
+                match self.tokenizer.tokenize_legend(&output1, Some(max_seq_len)) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let is_ov = e.reason.starts_with("overflow");
+                        let reason = if is_ov {
+                            format!("context_overflow: {e}")
+                        } else {
+                            format!("sanitize: {e}")
+                        };
+                        let mut r = LeanResolveResult::abstain(reason, elapsed_ms(t0));
+                        ctx_feats.insert("context_overflow_seq".into(), json!(is_ov));
+                        r.features.extend(ctx_feats);
+                        results[idx] = Some(r);
+                        continue;
+                    }
+                };
+            let tool_positions: Vec<i64> = per_tok1
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    e.and_then(|ent| {
+                        if ent.kind == "bridge_text" && ent.tool.is_some() {
+                            Some(i as i64)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+            if tool_positions.is_empty() {
+                let mut r =
+                    LeanResolveResult::abstain("no_tool_scores:no_tool_anchors", elapsed_ms(t0));
+                ctx_feats.insert("n_tool_anchors".into(), json!(0));
+                ctx_feats.insert("no_tool_anchors".into(), json!(true));
+                r.features.extend(ctx_feats);
+                results[idx] = Some(r);
+                continue;
+            }
+            let pre_ms = elapsed_ms(t0);
+            s1_preps.push(PreparedStep1 {
+                req_idx: idx,
+                ids: ids1,
+                tool_positions,
+                sel_recent,
+                ctx_feats,
+                pre_ms,
+                t0,
+            });
+        }
+
+        s1_preps.sort_by_key(|p| p.ids.len());
+
+        let mut s1_meta: HashMap<usize, Step1Meta> = HashMap::new();
+        let mut s2_jobs: Vec<(usize, usize, usize, f64)> = Vec::new(); // (req_idx, call_idx, tool_idx, prob)
+
+        for &idx in &single_indices {
+            s2_jobs.push((idx, 0, 0, 1.0));
+        }
+
+        let mut start = 0usize;
+        while start < s1_preps.len() {
+            let mut end = start;
+            let mut bucket_len = 0usize;
+            while end < s1_preps.len() {
+                let cand_len = bucket_len.max(s1_preps[end].ids.len());
+                let rows = end - start + 1;
+                if end > start && cand_len * rows > max_tokens {
+                    break;
+                }
+                bucket_len = cand_len;
+                end += 1;
+            }
+
+            let rows: Vec<Step1Row> = s1_preps[start..end]
+                .iter()
+                .map(|p| Step1Row {
+                    input_ids: p.ids.clone(),
+                    tool_positions: p.tool_positions.clone(),
+                    cls_position: 0,
+                })
+                .collect();
+
+            match self.engine.forward_step1_ragged(&rows, pad_id) {
+                Ok((logits_rows, enc_ms, heads_ms)) => {
+                    for (offset, row_logits) in logits_rows.into_iter().enumerate() {
+                        let prep = &s1_preps[start + offset];
+                        let req = &requests[prep.req_idx];
+                        let opts = &req.options;
+                        let temp = opts.temperature.unwrap_or(1.0).max(1e-6);
+                        let scaled: Vec<f64> =
+                            row_logits.iter().map(|&x| (x as f64) / temp).collect();
+                        let probs = softmax(&scaled);
+                        let mut tool_scores: Vec<(String, f64)> = req
+                            .tools
+                            .iter()
+                            .zip(probs.into_iter())
+                            .map(|(t, p)| (t.name.clone(), p))
+                            .collect();
+                        tool_scores.sort_by(|a, b| {
+                            b.1.partial_cmp(&a.1)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| a.0.cmp(&b.0))
+                        });
+
+                        let (winner_name, winner_p) = tool_scores[0].clone();
+                        let winner = req
+                            .tools
+                            .iter()
+                            .find(|t| t.name == winner_name)
+                            .unwrap_or(&req.tools[0]);
+                        let tool_scores_map: serde_json::Map<String, Value> = tool_scores
+                            .iter()
+                            .map(|(k, v)| (k.clone(), json!(v)))
+                            .collect();
+
+                        if winner.parameters.is_empty() {
+                            let mut res = self.finalize_empty_cands(
+                                winner,
+                                &[],
+                                prep.ctx_feats.clone(),
+                                prep.pre_ms,
+                                0.0,
+                                opts,
+                            );
+                            res.latency_ms = prep.pre_ms + enc_ms + heads_ms;
+                            if let Some(call) = res.calls.first_mut() {
+                                call.tool_prob = winner_p;
+                            }
+                            res.features.insert("resolve_mode".into(), json!("two_step"));
+                            res.features
+                                .insert("tool_scores".into(), Value::Object(tool_scores_map));
+                            res.features.insert("enc_ms".into(), json!(enc_ms));
+                            res.features.insert("heads_ms".into(), json!(heads_ms));
+                            res.features.insert("stage_sum_ms".into(), json!(res.latency_ms));
+                            res.features.insert("winner_prob".into(), json!(winner_p));
+                            results[prep.req_idx] = Some(res);
+                            continue;
+                        }
+
+                        if opts.skip_step2_if_complex && winner.is_complex_schema() {
+                            let mut res = LeanResolveResult {
+                                hit: false,
+                                status: "abstain".to_string(),
+                                tool_name: Some(winner.name.clone()),
+                                payload: None,
+                                payload_partial: HashMap::new(),
+                                missing_required: winner
+                                    .parameters
+                                    .iter()
+                                    .filter(|p| p.required)
+                                    .map(|p| p.name.clone())
+                                    .collect(),
+                                missing_optional: winner
+                                    .parameters
+                                    .iter()
+                                    .filter(|p| !p.required)
+                                    .map(|p| p.name.clone())
+                                    .collect(),
+                                joint_margin: 0.0,
+                                accept_score: 0.0,
+                                confidence: 0.0,
+                                latency_ms: prep.pre_ms + enc_ms + heads_ms,
+                                calls: Vec::new(),
+                                parameters: HashMap::new(),
+                                abstain_reason: Some("complex_schema".to_string()),
+                                error_reason: Some("complex_schema".to_string()),
+                                features: HashMap::new(),
+                            };
+                            res.features.extend(prep.ctx_feats.clone());
+                            res.features.insert("resolve_mode".into(), json!("two_step"));
+                            res.features
+                                .insert("tool_scores".into(), Value::Object(tool_scores_map));
+                            res.features.insert("pre_ms".into(), json!(prep.pre_ms));
+                            res.features.insert("enc_ms".into(), json!(enc_ms));
+                            res.features.insert("heads_ms".into(), json!(heads_ms));
+                            res.features.insert("stage_sum_ms".into(), json!(res.latency_ms));
+                            res.features.insert("winner_prob".into(), json!(winner_p));
+                            results[prep.req_idx] = Some(res);
+                            continue;
+                        }
+
+                        let max_calls = opts.max_calls.max(1);
+                        let mut admitted: Vec<(String, f64)> = vec![(winner_name, winner_p)];
+                        for (name, p) in tool_scores.iter().skip(1) {
+                            if admitted.len() >= max_calls {
+                                break;
+                            }
+                            if *p < opts.call_min_prob
+                                || *p < winner_p * opts.call_min_prob_ratio
+                            {
+                                break;
+                            }
+                            admitted.push((name.clone(), *p));
+                        }
+
+                        for (ci, (name, p)) in admitted.iter().enumerate() {
+                            if let Some(ti) = req.tools.iter().position(|t| &t.name == name) {
+                                s2_jobs.push((prep.req_idx, ci, ti, *p));
+                            }
+                        }
+
+                        s1_meta.insert(
+                            prep.req_idx,
+                            Step1Meta {
+                                sel_recent: prep.sel_recent.clone(),
+                                ctx_feats: prep.ctx_feats.clone(),
+                                pre_ms: prep.pre_ms,
+                                enc_ms,
+                                heads_ms,
+                                tool_scores_map,
+                                winner_p,
+                                admitted,
+                            },
+                        );
+                    }
+                }
+                Err(e) => {
+                    let reason = format!("step1_error: {e}");
+                    for prep in &s1_preps[start..end] {
+                        results[prep.req_idx] =
+                            Some(LeanResolveResult::error(reason.clone(), elapsed_ms(prep.t0)));
+                    }
+                }
+            }
+            start = end;
+        }
+
+        // ---------------- Phase 2: Batched Step 2 (single-tool + admitted calls) ----------------
+        struct PreparedStep2Job {
+            req_idx: usize,
+            call_idx: usize,
+            tool_idx: usize,
+            prep: PreparedFocused,
+        }
+
+        let mut s2_results: HashMap<(usize, usize), LeanResolveResult> = HashMap::new();
+        let mut s2_preps: Vec<PreparedStep2Job> = Vec::with_capacity(s2_jobs.len());
+
+        for &(req_idx, call_idx, tool_idx, _prob) in &s2_jobs {
+            let req = &requests[req_idx];
+            let schema = &req.tools[tool_idx];
+            let recent_slice = s1_meta
+                .get(&req_idx)
+                .map(|m| m.sel_recent.as_slice())
+                .unwrap_or(req.recent_context.as_slice());
+            match self.prepare_focused(
+                schema,
+                &req.utterance,
+                recent_slice,
+                req.now.as_deref(),
+                &req.options,
+            ) {
+                PrepOutcome::Ready(prep) => s2_preps.push(PreparedStep2Job {
+                    req_idx,
+                    call_idx,
+                    tool_idx,
+                    prep,
+                }),
+                PrepOutcome::Done(res) => {
+                    s2_results.insert((req_idx, call_idx), res);
+                }
+            }
+        }
+
+        s2_preps.sort_by_key(|j| j.prep.seq_len());
+
+        let mut start = 0usize;
+        while start < s2_preps.len() {
+            let mut end = start;
+            let mut bucket_len = 0usize;
+            while end < s2_preps.len() {
+                let cand_len = bucket_len.max(s2_preps[end].prep.seq_len());
+                let rows = end - start + 1;
+                if end > start && cand_len * rows > max_tokens {
+                    break;
+                }
+                bucket_len = cand_len;
+                end += 1;
+            }
+
+            let rows: Vec<Step2Row> = s2_preps[start..end]
+                .iter()
+                .map(|j| Step2Row {
+                    input_ids: j.prep.ids.clone(),
+                    param_positions: j.prep.param_pos.clone(),
+                    cand_starts: j.prep.starts_mat.clone(),
+                    cand_ends: j.prep.ends_mat.clone(),
+                })
+                .collect();
+
+            match self.engine.forward_step2_ragged(&rows, pad_id) {
+                Ok((logits_rows, enc_ms, heads_ms)) => {
+                    for (offset, row_logits) in logits_rows.into_iter().enumerate() {
+                        let job = &s2_preps[start + offset];
+                        let req = &requests[job.req_idx];
+                        let res = self.finish_focused(
+                            &req.tools[job.tool_idx],
+                            &job.prep,
+                            &row_logits,
+                            enc_ms,
+                            heads_ms,
+                            &req.options,
+                        );
+                        s2_results.insert((job.req_idx, job.call_idx), res);
+                    }
+                }
+                Err(e) => {
+                    let reason = format!("step2_error: {e}");
+                    for job in &s2_preps[start..end] {
+                        s2_results.insert(
+                            (job.req_idx, job.call_idx),
+                            job.prep.done_result(reason.clone()),
+                        );
+                    }
+                }
+            }
+            start = end;
+        }
+
+        // ---------------- Phase 3: Merge per-request results ----------------
+        for &idx in &single_indices {
+            if let Some(mut res) = s2_results.remove(&(idx, 0)) {
+                res.features.insert("resolve_mode".into(), json!("two_step"));
+                results[idx] = Some(res);
+            }
+        }
+
+        for (req_idx, meta) in s1_meta {
+            let mut calls: Vec<LeanCallResult> = Vec::new();
+            let mut first_res: Option<LeanResolveResult> = None;
+            for (ci, (_name, p)) in meta.admitted.iter().enumerate() {
+                if let Some(part) = s2_results.remove(&(req_idx, ci)) {
+                    calls.push(LeanCallResult {
+                        call_index: ci,
+                        tool_name: part.tool_name.clone(),
+                        payload: part.payload.clone().unwrap_or_default(),
+                        status: part.status.clone(),
+                        hit: part.hit,
+                        confidence: part.confidence,
+                        joint_margin: part.joint_margin,
+                        tool_prob: *p,
+                        missing_required: part.missing_required.clone(),
+                    });
+                    if first_res.is_none() {
+                        first_res = Some(part);
+                    }
+                }
+            }
+            if let Some(mut res) = first_res {
+                let step2_pre = res
+                    .features
+                    .get("pre_ms")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let step2_enc = res
+                    .features
+                    .get("enc_ms")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let step2_heads = res
+                    .features
+                    .get("heads_ms")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                res.latency_ms += meta.pre_ms + meta.enc_ms + meta.heads_ms;
+                res.features.extend(meta.ctx_feats);
+                res.features.insert("resolve_mode".into(), json!("two_step"));
+                res.features.insert("step1_pre_ms".into(), json!(meta.pre_ms));
+                res.features.insert("step1_enc_ms".into(), json!(meta.enc_ms));
+                res.features
+                    .insert("step1_heads_ms".into(), json!(meta.heads_ms));
+                res.features.insert("step2_pre_ms".into(), json!(step2_pre));
+                res.features.insert("step2_enc_ms".into(), json!(step2_enc));
+                res.features
+                    .insert("step2_heads_ms".into(), json!(step2_heads));
+                res.features
+                    .insert("pre_ms".into(), json!(meta.pre_ms + step2_pre));
+                res.features
+                    .insert("enc_ms".into(), json!(meta.enc_ms + step2_enc));
+                res.features
+                    .insert("heads_ms".into(), json!(meta.heads_ms + step2_heads));
+                res.features
+                    .insert("stage_sum_ms".into(), json!(res.latency_ms));
+                res.features
+                    .insert("tool_scores".into(), Value::Object(meta.tool_scores_map));
+                res.features.insert("winner_prob".into(), json!(meta.winner_p));
+                res.features.insert("n_calls".into(), json!(calls.len()));
+                res.calls = calls;
+                results[req_idx] = Some(res);
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| LeanResolveResult::abstain("unprepared_row", 0.0)))
+            .collect()
     }
 
     pub fn resolve_focused(

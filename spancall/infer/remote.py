@@ -14,6 +14,7 @@ from __future__ import annotations
 import http.client
 import json
 import socket
+import threading
 import urllib.error
 import urllib.parse
 from dataclasses import dataclass, field
@@ -93,8 +94,11 @@ class _JsonTransport:
         self.default_headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "Connection": "keep-alive",
             **dict(headers or {}),
         }
+        self._lock = threading.Lock()
+        self._conn: Optional[http.client.HTTPConnection] = None
         if unix_socket:
             self.scheme = "http"
             self.host = "localhost"
@@ -116,6 +120,14 @@ class _JsonTransport:
             return http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout_s)
         return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
 
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
     def request_json(
         self,
         method: str,
@@ -124,19 +136,38 @@ class _JsonTransport:
     ) -> Dict[str, Any]:
         full_path = f"{self.base_path}{path}"
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-        conn = self._open_conn()
-        try:
-            conn.request(method, full_path, body=payload, headers=dict(self.default_headers))
-            resp = conn.getresponse()
-            raw = resp.read()
-            if resp.status >= 400:
-                msg = raw.decode("utf-8", errors="replace")
-                raise RuntimeError(f"spancall-server {method} {path} returned HTTP {resp.status}: {msg}")
-            if not raw:
-                return {}
-            return json.loads(raw.decode("utf-8"))
-        finally:
-            conn.close()
+        headers = dict(self.default_headers)
+        with self._lock:
+            for attempt in range(2):
+                reused = self._conn is not None
+                if self._conn is None:
+                    self._conn = self._open_conn()
+                try:
+                    self._conn.request(method, full_path, body=payload, headers=headers)
+                    resp = self._conn.getresponse()
+                    raw = resp.read()
+                    if resp.will_close:
+                        self._conn.close()
+                        self._conn = None
+                    if resp.status >= 400:
+                        msg = raw.decode("utf-8", errors="replace")
+                        raise RuntimeError(
+                            f"spancall-server {method} {path} returned HTTP {resp.status}: {msg}"
+                        )
+                    if not raw:
+                        return {}
+                    return json.loads(raw.decode("utf-8"))
+                except (http.client.HTTPException, OSError):
+                    if self._conn is not None:
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    if attempt == 0 and reused:
+                        continue
+                    raise
+        return {}
 
 
 def _serialize_tool(tool: ToolDefinition) -> Dict[str, Any]:

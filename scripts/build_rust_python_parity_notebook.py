@@ -208,7 +208,7 @@ LIMIT = 0               # 0 = full eval set
 SEED = 42
 MAX_CALLS = 1
 WARMUP = 1
-EVAL_BATCH_SIZE = 1     # 1 = true 1-input-at-a-time side-by-side Python vs Rust (>1 for batched throughput)
+EVAL_BATCH_SIZE = 8     # >1 for batched throughput (1 = single-input side-by-side Python vs Rust)
 EVAL_WORKERS = min(8, os.cpu_count() or 2)
 LOGITS_LIMIT = 50       # Raw H1/H3 logit parity check on N evenly-spaced rows (0 = all)
 FIXTURE_LIMIT = 5       # Golden fixture slice for Stage 1 `cargo test`

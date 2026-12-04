@@ -37,6 +37,15 @@ pub struct Step2Output {
     pub heads_ms: f64,
 }
 
+/// One Step-1 row for the ragged batch API. Rows may have different sequence
+/// lengths `L` and candidate tool counts `T`; they are right-padded for a
+/// single encoder forward and scored per row.
+pub struct Step1Row {
+    pub input_ids: Vec<u32>,
+    pub tool_positions: Vec<i64>,
+    pub cls_position: i64,
+}
+
 /// One Step-2 row for the ragged batch API. `cand_starts`/`cand_ends` are
 /// `[K][C]` (rectangular within a row); rows may have different `L`, `K` and
 /// `C`, and are right-padded internally.
@@ -189,6 +198,74 @@ impl SpanCallEngine {
         })
     }
 
+    /// Encodes several ragged Step-1 rows in ONE padded forward pass.
+    ///
+    /// Returns one `[T]` tool-logit vector per row plus the amortised encode
+    /// and head times (`total / pending.len()`). Rows with empty
+    /// `tool_positions` short-circuit to empty logits without touching the
+    /// backbone.
+    pub fn forward_step1_ragged(
+        &self,
+        rows: &[Step1Row],
+        pad_token_id: u32,
+    ) -> Result<(Vec<Vec<f32>>, f64, f64)> {
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; rows.len()];
+        let mut pending: Vec<usize> = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            if r.tool_positions.is_empty() || r.input_ids.is_empty() {
+                results[i] = Some(Vec::new());
+            } else {
+                pending.push(i);
+            }
+        }
+        if pending.is_empty() {
+            return Ok((
+                results.into_iter().map(|r| r.unwrap_or_default()).collect(),
+                0.0,
+                0.0,
+            ));
+        }
+
+        let max_l = pending
+            .iter()
+            .map(|&i| rows[i].input_ids.len())
+            .max()
+            .unwrap_or(0);
+        let b = pending.len();
+        let mut flat_ids = vec![pad_token_id; b * max_l];
+        let mut flat_mask = vec![0u32; b * max_l];
+        for (bi, &ri) in pending.iter().enumerate() {
+            let ids = &rows[ri].input_ids;
+            flat_ids[bi * max_l..bi * max_l + ids.len()].copy_from_slice(ids);
+            flat_mask[bi * max_l..bi * max_l + ids.len()].fill(1);
+        }
+        let ids_t = Tensor::from_vec(flat_ids, (b, max_l), &self.device)?;
+        let mask_t = Tensor::from_vec(flat_mask, (b, max_l), &self.device)?;
+        let t_enc = Instant::now();
+        let h = self.encoder.forward(&ids_t, &mask_t)?;
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+
+        let t_heads = Instant::now();
+        for (bi, &ri) in pending.iter().enumerate() {
+            let r = &rows[ri];
+            let t = r.tool_positions.len();
+            let h_row = h.narrow(0, bi, 1)?.narrow(1, 0, r.input_ids.len())?;
+            let pos_t = Tensor::from_vec(r.tool_positions.clone(), (1, t), &self.device)?;
+            let tool_h = gather_token_embeddings(&h_row, &pos_t)?;
+            let cls_t = Tensor::from_vec(vec![r.cls_position], 1, &self.device)?;
+            let cls_h = extract_cls_embedding(&h_row, Some(&cls_t))?;
+            let logits = self.tool_head.forward(&tool_h, Some(&cls_h))?.to_vec2::<f32>()?;
+            results[ri] = Some(logits.into_iter().next().unwrap_or_default());
+        }
+        let heads_ms = t_heads.elapsed().as_secs_f64() * 1000.0;
+        let share = |ms: f64| ms / b as f64;
+        Ok((
+            results.into_iter().map(|r| r.unwrap_or_default()).collect(),
+            share(enc_ms),
+            share(heads_ms),
+        ))
+    }
+
     /// Encodes several ragged Step-2 rows in ONE padded forward pass.
     ///
     /// Returns one `[K][C]` span-logit matrix per row plus the amortised encode
@@ -248,7 +325,7 @@ impl SpanCallEngine {
             let r = &rows[ri];
             let k = r.param_positions.len();
             let c = r.cand_starts.first().map(|v| v.len()).unwrap_or(0);
-            let h_row = h.narrow(0, bi, 1)?;
+            let h_row = h.narrow(0, bi, 1)?.narrow(1, 0, r.input_ids.len())?;
             let pos_t = Tensor::from_vec(r.param_positions.clone(), (1, k), &self.device)?;
             let param_h = gather_token_embeddings(&h_row, &pos_t)?;
             let flat_s: Vec<i64> = r.cand_starts.iter().flat_map(|p| p.iter().copied()).collect();

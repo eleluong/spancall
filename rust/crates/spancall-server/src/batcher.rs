@@ -95,8 +95,7 @@ impl WorkerHandle {
                             let _ = reply.send(out);
                         }
                         WorkerJob::ResolveBatch { requests, reply } => {
-                            let out: Vec<LeanResolveResult> =
-                                requests.iter().map(|r| resolver.resolve(r)).collect();
+                            let out = resolver.resolve_batch(&requests);
                             let _ = reply.send(out);
                         }
                     }

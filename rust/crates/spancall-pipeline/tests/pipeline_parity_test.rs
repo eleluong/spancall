@@ -202,5 +202,65 @@ fn test_pipeline_end_to_end_parity_if_present() -> anyhow::Result<()> {
             );
         }
     }
+
+    // 4. Batched resolve_batch parity vs individual resolve() + stage-sum invariant
+    let mut batch_reqs: Vec<ResolveRequest> = doc
+        .fixtures
+        .iter()
+        .map(|f| {
+            let mut req = f.request.clone();
+            req.options.min_joint_margin = rc.min_joint_margin;
+            req.options.collapse_guard = rc.collapse_guard;
+            req.options.prevent_param_collapse = rc.prevent_param_collapse;
+            req
+        })
+        .collect();
+    // Append an empty-tools request to exercise Phase-0 short-circuit in a mixed batch.
+    if let Some(first) = batch_reqs.first().cloned() {
+        let mut empty_req = first;
+        empty_req.tools.clear();
+        batch_reqs.push(empty_req);
+    }
+
+    let singles: Vec<_> = batch_reqs.iter().map(|r| resolver.resolve(r)).collect();
+    let batched = resolver.resolve_batch(&batch_reqs);
+    assert_eq!(batched.len(), singles.len());
+
+    let stage_keys = ["pre_ms", "mask_ms", "enc_ms", "heads_ms", "decode_ms", "post_ms"];
+    for (i, (s, b)) in singles.iter().zip(batched.iter()).enumerate() {
+        assert_eq!(b.hit, s.hit, "[batch idx {i}] hit mismatch");
+        assert_eq!(b.status, s.status, "[batch idx {i}] status mismatch");
+        assert_eq!(b.tool_name, s.tool_name, "[batch idx {i}] tool_name mismatch");
+        assert_eq!(
+            serde_json::to_value(&b.payload)?,
+            serde_json::to_value(&s.payload)?,
+            "[batch idx {i}] payload mismatch"
+        );
+        assert!(
+            (b.joint_margin - s.joint_margin).abs() < 1e-4,
+            "[batch idx {i}] joint_margin mismatch: {} vs {}",
+            b.joint_margin,
+            s.joint_margin
+        );
+        // Verify stage timers sum to latency_ms on both single and batched results.
+        for (label, res) in [("single", s), ("batch", b)] {
+            if res.features.contains_key("enc_ms") {
+                let stage_sum: f64 = stage_keys
+                    .iter()
+                    .map(|k| {
+                        res.features
+                            .get(*k)
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0)
+                    })
+                    .sum();
+                assert!(
+                    (stage_sum - res.latency_ms).abs() < 1e-4,
+                    "[{label} idx {i}] stage_sum ({stage_sum}) != latency_ms ({})",
+                    res.latency_ms
+                );
+            }
+        }
+    }
     Ok(())
 }
