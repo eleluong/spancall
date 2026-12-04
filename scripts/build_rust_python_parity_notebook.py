@@ -74,6 +74,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 IS_COLAB = "COLAB_RELEASE_TAG" in os.environ
 GIT_REPO_URL = "https://github.com/eleluong/spancall.git"
 GIT_BRANCH = "main"
+AUTO_GIT_PULL = True               # Pull latest origin/<GIT_BRANCH> on startup (non-fatal if offline/dirty)
 AUTO_INSTALL_MISSING_DEPS = True   # Installs missing deps without touching pre-installed torch
 INSTALL_RUST_IF_MISSING = False    # Set True on fresh Colab/Linux runtimes without cargo
 
@@ -118,6 +119,21 @@ os.chdir(PROJECT_ROOT)
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+if AUTO_GIT_PULL and (PROJECT_ROOT / ".git").is_dir():
+    _pull = subprocess.run(
+        ["git", "pull", "--ff-only", "origin", GIT_BRANCH],
+        cwd=str(PROJECT_ROOT),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if _pull.returncode == 0:
+        if _pull.stdout.strip():
+            print(f"[git pull] {_pull.stdout.strip()}")
+    else:
+        _msg = (_pull.stderr or _pull.stdout).strip().splitlines()[-1:] or ["continuing with local files"]
+        print(f"[git pull] skipped/warning: {_msg[0]}")
+
 if AUTO_INSTALL_MISSING_DEPS:
     _pkg_map = {
         "jinja2": "jinja2>=3.1.0",
@@ -148,7 +164,15 @@ import torch
 
 CARGO_BIN = shutil.which("cargo")
 _has_pytest = importlib.util.find_spec("pytest") is not None
-print(f"Project root : {PROJECT_ROOT}")
+_git_rev = subprocess.run(
+    ["git", "rev-parse", "--short", "HEAD"],
+    cwd=str(PROJECT_ROOT),
+    text=True,
+    capture_output=True,
+    check=False,
+)
+_commit_str = _git_rev.stdout.strip() if _git_rev.returncode == 0 else "unknown"
+print(f"Project root : {PROJECT_ROOT} (commit={_commit_str})")
 print(f"Python       : {sys.executable} ({platform.python_version()})")
 print(f"PyTorch      : {torch.__version__} (cuda={torch.cuda.is_available()}, mps={getattr(torch.backends, 'mps', None) is not None and torch.backends.mps.is_available()})")
 print(f"pytest       : {'OK' if _has_pytest else 'MISSING'}")

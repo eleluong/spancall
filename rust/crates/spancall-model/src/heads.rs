@@ -50,7 +50,7 @@ impl ToolHead {
         };
         let cls = cls.expand((b, t, d))?.contiguous()?;
         let inp = Tensor::cat(&[&tool_h, &cls], 2)?.contiguous()?;
-        let h = self.fc1.forward(&inp)?.gelu()?;
+        let h = self.fc1.forward(&inp)?.gelu_erf()?;
         let logits = self.fc2.forward(&h.contiguous()?)?.squeeze(2)?;
         Ok(logits)
     }
