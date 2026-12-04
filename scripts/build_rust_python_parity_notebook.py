@@ -125,6 +125,9 @@ if AUTO_INSTALL_MISSING_DEPS:
         "pydantic": "pydantic>=2.0.0",
         "safetensors": "safetensors",
         "transformers": "transformers>=4.40.0",
+        "datasets": "datasets>=2.0.0",
+        "huggingface_hub": "huggingface_hub",
+        "tqdm": "tqdm",
         "pytest": "pytest>=7.0.0",
     }
     _missing = [pkg for mod, pkg in _pkg_map.items() if importlib.util.find_spec(mod) is None]
@@ -154,19 +157,35 @@ print(f"Cargo        : {CARGO_BIN or 'NOT FOUND'}")
     ),
     _code(
         """# --- Mode & Model Selection ---
-MODE = "synthetic"  # "synthetic" (offline tiny ModernBERT, no downloads) | "checkpoint"
+MODE = "checkpoint"  # "checkpoint" (real full eval set) | "synthetic" (offline 2-sample smoke test)
 CHECKPOINT_SOURCE = "convoicon/spancall-lean-v4-modernbert-8k"
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
+ATTN_IMPLEMENTATION = "auto"    # "auto" | "flash_attention_2" | "sdpa" | "eager"
+TRUST_REMOTE_CODE = None        # None = inherit from resolve_config.json
 
-# --- Dataset & Sampling ---
-DATA_PATH = str(PROJECT_ROOT / "data" / "eval_v3_3" / "fair_eval_combined.jsonl")
-LIMIT = 50          # Number of samples to compare (0 = full split)
+# --- Full Eval Set Selection ---
+#   "fair_v3_3" : Tier 1 matched Fair Eval (data/eval_v3_3/fair_eval_combined.jsonl, 3,470 rows; auto-built from HF if missing)
+#   "hf_v4"     : Direct HF splits (convoicon/spancall v4 -> hermes_eval,xlam_eval)
+#   "custom"    : Custom JSONL at DATA_PATH
+EVAL_SET = "fair_v3_3"
+FAIR_SPLIT_NAME = "fair_eval_combined"
+HF_DATASET_ID = "convoicon/spancall"
+HF_DATASET_CONFIG = "v4"
+HF_EVAL_SPLITS = "hermes_eval,xlam_eval"
+DATA_PATH = str(PROJECT_ROOT / "data" / "eval_v3_3" / f"{FAIR_SPLIT_NAME}.jsonl")
+
+# --- 1-Input Side-by-Side Execution ---
+LIMIT = 0               # 0 = full eval set
 SEED = 42
 MAX_CALLS = 1
 WARMUP = 1
-BATCH_SIZE = 2      # > 0 also benchmarks and checks /v1/resolve/batch parity
+EVAL_BATCH_SIZE = 1     # 1 = true 1-input-at-a-time side-by-side Python vs Rust (>1 for batched throughput)
+EVAL_WORKERS = min(8, os.cpu_count() or 2)
+LOGITS_LIMIT = 50       # Raw H1/H3 logit parity check on N evenly-spaced rows (0 = all)
+FIXTURE_LIMIT = 20      # Golden fixture slice for Stage 1 `cargo test`
+BATCH_SIZE = 0          # > 0 also runs secondary /v1/resolve/batch vs single-call parity
 
-# --- Device & Precision ---
+# --- Device & Precision (auto-uses GPU when available) ---
 if MODE == "synthetic":
     PY_DEVICE = "cpu"
     PY_DTYPE = "fp32"
@@ -182,7 +201,7 @@ else:
 
 # --- Rust Server Build / Connection ---
 CARGO_PROFILE = "release"       # "release" | "debug"
-CARGO_FEATURES = ""             # "" = auto from RUST_DEVICE (e.g. "metal" or "cuda,flash-attn")
+CARGO_FEATURES = ""             # "" = auto ("cuda" on CUDA, "metal" on MPS; set "cuda,flash-attn" for FA2)
 EXISTING_SERVER_URL = ""        # Optional: e.g. "http://127.0.0.1:8080" (skip building/spawning)
 EXISTING_UNIX_SOCKET = ""       # Optional: e.g. "/tmp/spancall.sock"
 
@@ -198,7 +217,10 @@ Path(OUT_DIR).mkdir(parents=True, exist_ok=True)
 PARITY_DIR = str(Path(OUT_DIR) / "parity_fixtures")
 REPORT_PATH = str(Path(OUT_DIR) / "comparison_report.json")
 
-print(f"MODE={MODE} | Py={PY_DEVICE}/{PY_DTYPE} | Rust={RUST_DEVICE}/{RUST_DTYPE} | OUT_DIR={OUT_DIR}")
+print(
+    f"MODE={MODE} | EVAL_SET={EVAL_SET} | LIMIT={LIMIT or 'ALL'} | "
+    f"eval_bs={EVAL_BATCH_SIZE} | Py={PY_DEVICE}/{PY_DTYPE} | Rust={RUST_DEVICE}/{RUST_DTYPE}"
+)
 """
     ),
     _md("## 1. Stage 0 — Build `spancall-server` & Run Unit Tests"),
@@ -210,7 +232,7 @@ print(f"MODE={MODE} | Py={PY_DEVICE}/{PY_DTYPE} | Rust={RUST_DEVICE}/{RUST_DTYPE
     if dev == "metal":
         return "metal"
     if dev == "cuda":
-        return "cuda,flash-attn"
+        return "cuda"
     return ""
 
 
@@ -238,6 +260,83 @@ if RUN_UNIT_TESTS:
     run_cmd([sys.executable, "-m", "pytest", "-v", "tests/test_candle_export_and_remote.py"], cwd=str(PROJECT_ROOT))
 """
     ),
+    _md("## 1b. Prepare Full Evaluation Dataset"),
+    _code(
+        """ACTIVE_DATA_PATH = None
+FIXTURE_DATA_PATH = None
+
+if MODE == "synthetic":
+    print("Synthetic mode: using built-in synthetic samples (set MODE='checkpoint' for full eval).")
+elif EVAL_SET == "fair_v3_3":
+    _eval_dir = PROJECT_ROOT / "data" / "eval_v3_3"
+    _target_file = _eval_dir / f"{FAIR_SPLIT_NAME}.jsonl"
+    if not _target_file.is_file() or not (_eval_dir / "manifest.json").is_file():
+        from datasets import load_dataset
+        from spancall.data.schema import hf_row_to_sample_dict
+
+        _raw_dir = PROJECT_ROOT / "data" / "v3_3_raw_from_hf"
+        _raw_dir.mkdir(parents=True, exist_ok=True)
+        _src_splits = [
+            "hermes_eval",
+            "xlam_eval",
+            "hermes_test_ood_schema",
+            "xlam_test_ood_schema",
+            "hermes_test_ood_para",
+            "xlam_test_ood_para",
+            "hermes_test_adversarial",
+            "xlam_test_adversarial",
+        ]
+        for _sp in _src_splits:
+            _dst = _raw_dir / f"{_sp}.jsonl"
+            if _dst.is_file():
+                continue
+            try:
+                _ds = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=_sp, token=HF_TOKEN)
+            except Exception as _exc:
+                print(f"[eval-prep] HF split {_sp} unavailable ({_exc}) -- skipped")
+                continue
+            with _dst.open("w", encoding="utf-8") as _fh:
+                for _row in _ds:
+                    _fh.write(json.dumps(hf_row_to_sample_dict(_row), ensure_ascii=False) + "\\n")
+            print(f"[eval-prep] Exported {_sp:<26} n={len(_ds):>5} -> {_dst}")
+        run_cmd(
+            [
+                sys.executable,
+                str(PROJECT_ROOT / "scripts" / "build_fair_eval_v3_3.py"),
+                "--data-dir", str(_raw_dir),
+                "--out-dir", str(_eval_dir),
+                "--seed", str(SEED),
+            ],
+            cwd=str(PROJECT_ROOT),
+        )
+    ACTIVE_DATA_PATH = str(_target_file)
+    FIXTURE_DATA_PATH = str(_target_file)
+    _n_rows = sum(1 for _line in Path(ACTIVE_DATA_PATH).open(encoding="utf-8") if _line.strip())
+    print(f"Prepared Fair Eval split: {ACTIVE_DATA_PATH} ({_n_rows} rows)")
+elif EVAL_SET == "hf_v4":
+    from datasets import load_dataset
+    from spancall.data.schema import hf_row_to_sample_dict
+
+    _slice_path = Path(OUT_DIR) / "hf_fixture_slice.jsonl"
+    _first_sp = [s.strip() for s in HF_EVAL_SPLITS.split(",") if s.strip()][0]
+    _ds_slice = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=_first_sp, token=HF_TOKEN)
+    if "n_calls" in getattr(_ds_slice, "column_names", ()):
+        _ds_slice = _ds_slice.filter(lambda x: x["n_calls"] <= MAX_CALLS)
+    _take = min(len(_ds_slice), max(1, FIXTURE_LIMIT))
+    with _slice_path.open("w", encoding="utf-8") as _fh:
+        for _row in _ds_slice.select(range(_take)):
+            _fh.write(json.dumps(hf_row_to_sample_dict(_row), ensure_ascii=False) + "\\n")
+    FIXTURE_DATA_PATH = str(_slice_path)
+    print(f"Using HF splits {HF_EVAL_SPLITS!r} (fixture slice: {_slice_path}, {_take} rows)")
+else:
+    if not Path(DATA_PATH).is_file():
+        raise FileNotFoundError(f"Custom DATA_PATH not found: {DATA_PATH}")
+    ACTIVE_DATA_PATH = DATA_PATH
+    FIXTURE_DATA_PATH = DATA_PATH
+    _n_rows = sum(1 for _line in Path(ACTIVE_DATA_PATH).open(encoding="utf-8") if _line.strip())
+    print(f"Using custom eval JSONL: {ACTIVE_DATA_PATH} ({_n_rows} rows)")
+"""
+    ),
     _md("## 2. Stage 1 — Export Golden Fixtures & Run Rust Workspace Parity Tests"),
     _code(
         """from scripts.export_parity_fixtures import export_parity_fixtures
@@ -246,13 +345,13 @@ BUNDLE_DIR = None
 if RUN_RUST_FIXTURE_TESTS:
     if not CARGO_BIN:
         raise RuntimeError("`cargo` not found; cannot run Rust fixture parity tests.")
-    fixture_limit = min(LIMIT if LIMIT > 0 else 50, 20 if MODE == "checkpoint" else 5)
+    _fix_n = min(LIMIT, FIXTURE_LIMIT) if LIMIT > 0 else FIXTURE_LIMIT
     summary = export_parity_fixtures(
         out_dir=PARITY_DIR,
         checkpoint=None if MODE == "synthetic" else CHECKPOINT_SOURCE,
         synthetic=(MODE == "synthetic"),
-        data_path=None if MODE == "synthetic" else DATA_PATH,
-        limit=fixture_limit,
+        data_path=None if MODE == "synthetic" else FIXTURE_DATA_PATH,
+        limit=min(_fix_n, 5) if MODE == "synthetic" else _fix_n,
         backbone_dtype="fp32",
         seed=SEED,
     )
@@ -276,20 +375,24 @@ else:
     print("Skipping Stage 1 golden fixture tests (RUN_RUST_FIXTURE_TESTS=False).")
 """
     ),
-    _md("## 3. Stage 2 — Run Live Python vs Rust Server Comparison"),
+    _md("## 3. Stage 2 — Run Full Eval-Set Side-by-Side Comparison (Python vs Rust)"),
     _code(
         """cmp_cmd = [
     sys.executable,
     str(PROJECT_ROOT / "scripts" / "compare_rust_python.py"),
     "--limit", str(LIMIT),
+    "--logits-limit", str(LOGITS_LIMIT),
     "--seed", str(SEED),
     "--max-calls", str(MAX_CALLS),
     "--warmup", str(WARMUP),
+    "--eval-batch-size", str(EVAL_BATCH_SIZE),
+    "--eval-workers", str(EVAL_WORKERS),
     "--batch-size", str(BATCH_SIZE),
     "--py-device", PY_DEVICE,
     "--py-dtype", PY_DTYPE,
     "--rust-device", RUST_DEVICE,
     "--rust-dtype", RUST_DTYPE,
+    "--attn-implementation", ATTN_IMPLEMENTATION,
     "--out", OUT_DIR,
     "--report", REPORT_PATH,
 ]
@@ -300,8 +403,18 @@ else:
     cmp_cmd.extend(["--checkpoint", CHECKPOINT_SOURCE])
     if HF_TOKEN:
         cmp_cmd.extend(["--token", HF_TOKEN])
-    if DATA_PATH:
-        cmp_cmd.extend(["--data", DATA_PATH])
+    if TRUST_REMOTE_CODE is True:
+        cmp_cmd.append("--trust-remote-code")
+    elif TRUST_REMOTE_CODE is False:
+        cmp_cmd.append("--no-trust-remote-code")
+    if EVAL_SET == "hf_v4":
+        cmp_cmd.extend([
+            "--hf-dataset", HF_DATASET_ID,
+            "--hf-config", HF_DATASET_CONFIG,
+            "--hf-split", HF_EVAL_SPLITS,
+        ])
+    elif ACTIVE_DATA_PATH:
+        cmp_cmd.extend(["--data", ACTIVE_DATA_PATH])
 
 if EXISTING_SERVER_URL:
     cmp_cmd.extend(["--server-url", EXISTING_SERVER_URL])
@@ -382,15 +495,28 @@ print(
 
 ev = report.get("eval")
 if ev is not None:
+    _metric_keys = [k for k, v in ev["python"].items() if isinstance(v, (int, float))]
     _show_rows("ToolCallEvaluator Metrics (Python vs Rust)", [
         {
             "metric": k,
-            "python": round(ev["python"][k] * 100.0, 3),
-            "rust": round(ev["rust"][k] * 100.0, 3),
+            "python_pct": round(ev["python"][k] * 100.0, 3),
+            "rust_pct": round(ev["rust"][k] * 100.0, 3),
             "delta_pp": round(ev["delta_pp"][k], 4),
         }
-        for k in ev["python"]
+        for k in _metric_keys
     ])
+    _py_err = ev["python"].get("errors") or {}
+    _ru_err = ev["rust"].get("errors") or {}
+    if _py_err:
+        _show_rows("7-Bucket Error Taxonomy (False Hits)", [
+            {
+                "bucket": b,
+                "python": _py_err.get(b, 0),
+                "rust": _ru_err.get(b, 0),
+                "diff": _ru_err.get(b, 0) - _py_err.get(b, 0),
+            }
+            for b in _py_err
+        ])
 
 mismatches = s2["mismatches"]
 if mismatches:

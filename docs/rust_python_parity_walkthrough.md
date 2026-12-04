@@ -78,18 +78,29 @@ What this does automatically:
 
 ## 4. Comparing Against a Real Checkpoint & Eval Dataset
 
-### 4.1 Auto-export + auto-spawn (200-sample smoke run)
+### 4.1 Full Eval Set — 1 Input Side-by-Side on GPU (Default)
+
+By default, `compare_rust_python.py` evaluates **all rows** (`--limit 0`), runs **1 input at a time side-by-side** (`--eval-batch-size 1`), checks raw `H1`/`H3` logits on 50 evenly-spaced rows (`--logits-limit 50`), and auto-selects GPU (`--py-device auto --py-dtype auto --rust-device auto --rust-dtype auto`):
 
 ```bash
+# Tier 1 Fair Eval (3,470 rows)
 .venv/bin/python scripts/compare_rust_python.py \
-  --checkpoint convoicon/spancall-lean-v3-3 \
+  --checkpoint convoicon/spancall-lean-v4-modernbert-8k \
   --data data/eval_v3_3/fair_eval_combined.jsonl \
-  --limit 200 \
-  --out results/rust_python_cmp_200 \
+  --out results/fair_eval_rust_vs_py \
+  --strict
+
+# Or directly from Hugging Face v4 eval splits
+.venv/bin/python scripts/compare_rust_python.py \
+  --checkpoint convoicon/spancall-lean-v4-modernbert-8k \
+  --hf-dataset convoicon/spancall \
+  --hf-config v4 \
+  --hf-split hermes_eval,xlam_eval \
+  --out results/v4_eval_rust_vs_py \
   --strict
 ```
 
-This persists the exported bundle under `results/rust_python_cmp_200/bundle` and writes the full JSON diff/latency report to `results/rust_python_cmp_200/comparison_report.json`.
+This persists the exported bundle under `<out>/bundle`, predictions in `<out>/py_preds.jsonl` and `<out>/rust_preds.jsonl`, and the full diff/eval/latency report in `<out>/comparison_report.json`. Pass `--eval-batch-size 16` to benchmark batched throughput instead of 1-by-1 latency, or `--limit 200` for a quick subset.
 
 ### 4.2 Connecting to an already-running `spancall-server`
 
@@ -98,7 +109,7 @@ To benchmark an existing server (e.g., running on Metal or CUDA, or over a Unix 
 ```bash
 # Terminal 1 — export once (if not already exported) and launch spancall-server
 .venv/bin/python -m spancall.infer.export \
-  --source convoicon/spancall-lean-v3-3 \
+  --source convoicon/spancall-lean-v4-modernbert-8k \
   --out results/candle_bundle \
   --backbone-dtype fp16
 
@@ -108,34 +119,21 @@ To benchmark an existing server (e.g., running on Metal or CUDA, or over a Unix 
   --dtype fp16 \
   --unix-socket /tmp/spancall.sock
 
-# Terminal 2 — run comparison against the running server
+# Terminal 2 — run full-eval 1-by-1 comparison against the running server
 .venv/bin/python scripts/compare_rust_python.py \
-  --checkpoint convoicon/spancall-lean-v3-3 \
+  --checkpoint convoicon/spancall-lean-v4-modernbert-8k \
   --py-device mps --py-dtype fp16 \
   --unix-socket /tmp/spancall.sock \
   --data data/eval_v3_3/fair_eval_combined.jsonl \
-  --limit 200 \
-  --batch-size 16 \
-  --report results/cmp_metal_fp16.json
+  --report results/cmp_metal_fp16.json \
+  --strict
 ```
 
 For TCP instead of a Unix socket, pass `--server-url http://127.0.0.1:8080`.
 
-### 4.3 Full Tier 1 Fair Eval (`n = 3,470`, ±0.1 pp Gate)
+### 4.3 Interactive Notebook (Full Eval Set by Default)
 
-Pass `--limit 0` (and optionally `--no-check-logits` to skip per-sample Step-1/Step-2 tensor trace capture if you only want Stage 2 + `ToolCallEvaluator` parity):
-
-```bash
-.venv/bin/python scripts/compare_rust_python.py \
-  --checkpoint convoicon/spancall-lean-v3-3 \
-  --data data/eval_v3_3/fair_eval_combined.jsonl \
-  --limit 0 \
-  --rust-device metal --rust-dtype fp16 \
-  --py-device mps --py-dtype fp16 \
-  --batch-size 16 \
-  --out results/fair_eval_rust_vs_py \
-  --strict
-```
+Open [`notebooks/spancall_rust_python_parity.ipynb`](../notebooks/spancall_rust_python_parity.ipynb). By default (`MODE = "checkpoint"`, `EVAL_SET = "fair_v3_3"`, `LIMIT = 0`, `EVAL_BATCH_SIZE = 1`), it auto-detects CUDA/Metal GPUs, builds `spancall-server`, prepares `data/eval_v3_3/fair_eval_combined.jsonl` from Hugging Face if missing, runs Stage 1 golden fixture tests, runs the full eval set side-by-side, and displays the `ToolCallEvaluator` + 7-bucket error taxonomy tables and latency charts.
 
 ---
 

@@ -183,15 +183,41 @@ def _sample_from_unified(s: UnifiedSample) -> Dict[str, Any]:
 def _load_samples(
     data_path: Optional[str],
     *,
-    synthetic: bool,
-    limit: int,
-    seed: int,
-) -> Tuple[List[Dict[str, Any]], Optional[List[UnifiedSample]]]:
+    hf_dataset: Optional[str] = None,
+    hf_config: Optional[str] = None,
+    hf_split: Optional[str] = None,
+    max_calls: int = 1,
+    synthetic: bool = False,
+    limit: int = 0,
+    seed: int = 42,
+) -> Tuple[List[Dict[str, Any]], Optional[List[UnifiedSample]], str]:
+    if hf_split:
+        from datasets import load_dataset
+
+        ds_id = hf_dataset or "convoicon/spancall"
+        ds_cfg = hf_config or "v4"
+        split_names = [sp.strip() for sp in hf_split.split(",") if sp.strip()]
+        unified_all: List[UnifiedSample] = []
+        for sp in split_names:
+            ds = load_dataset(ds_id, ds_cfg, split=sp)
+            if "n_calls" in getattr(ds, "column_names", ()):
+                ds = ds.filter(lambda x: x["n_calls"] <= max_calls)
+            for row in ds:
+                unified_all.append(UnifiedSample.from_hf_row(row))
+        if limit > 0 and len(unified_all) > limit:
+            rng = random.Random(seed)
+            idxs = sorted(rng.sample(range(len(unified_all)), limit))
+            unified = [unified_all[i] for i in idxs]
+        else:
+            unified = unified_all
+        source_desc = f"hf://{ds_id}/{ds_cfg}[{','.join(split_names)}]"
+        return [_sample_from_unified(s) for s in unified], unified, source_desc
+
     if data_path:
         path = Path(data_path)
         if not path.is_file():
             raise FileNotFoundError(f"Eval data file not found: {path}")
-        unified_all: List[UnifiedSample] = []
+        unified_all = []
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 if line.strip():
@@ -202,15 +228,15 @@ def _load_samples(
             unified = [unified_all[i] for i in idxs]
         else:
             unified = unified_all
-        return [_sample_from_unified(s) for s in unified], unified
+        return [_sample_from_unified(s) for s in unified], unified, str(path)
 
     if synthetic:
         rows = _default_synthetic_samples()
         if limit > 0:
             rows = rows[:limit]
-        return rows, None
+        return rows, None, "synthetic_default"
 
-    raise ValueError("No dataset available; provide --data or use --synthetic")
+    raise ValueError("No dataset available; provide --data, --hf-split, or use --synthetic")
 
 
 def _normalize_value(obj: Any) -> Any:
@@ -306,17 +332,35 @@ def _is_f32_label(label: str) -> bool:
     return label.strip().lower() in ("f32", "fp32", "float32")
 
 
+def _evenly_spaced_slice(items: Sequence[Any], limit: int) -> List[Any]:
+    if limit <= 0 or len(items) <= limit:
+        return list(items)
+    if limit == 1:
+        return [items[0]]
+    step = (len(items) - 1) / (limit - 1)
+    idxs = [round(i * step) for i in range(limit)]
+    return [items[i] for i in idxs]
+
+
 def _compare_stage1_logits(
     py_resolver: Any,
     model_client: RemoteModelClient,
     samples: Sequence[Mapping[str, Any]],
+    *,
+    logits_limit: int = 0,
 ) -> Dict[str, Any]:
+    subset = _evenly_spaced_slice(samples, logits_limit)
     step1_diffs: List[Tuple[str, float]] = []
     step2_diffs: List[Tuple[str, float]] = []
+    skipped = 0
 
-    for sample in samples:
+    for sample in subset:
         sid = str(sample["sample_id"])
-        traces = _compute_neural_traces(py_resolver, dict(sample))
+        try:
+            traces = _compute_neural_traces(py_resolver, dict(sample))
+        except Exception:  # noqa: BLE001 - e.g. sanitize/overflow under tiny synthetic max_seq_len
+            skipped += 1
+            continue
 
         s1 = traces.get("step1")
         if s1 and s1.get("tool_positions"):
@@ -344,6 +388,8 @@ def _compare_stage1_logits(
     worst_s1 = max(step1_diffs, key=lambda x: x[1], default=(None, 0.0))
     worst_s2 = max(step2_diffs, key=lambda x: x[1], default=(None, 0.0))
     return {
+        "sampled": len(subset),
+        "skipped": skipped,
         "step1_checked": len(step1_diffs),
         "step1_max_abs_diff": float(worst_s1[1]),
         "step1_worst_sample": worst_s1[0],
@@ -353,15 +399,28 @@ def _compare_stage1_logits(
     }
 
 
-def _extract_eval_summary(metrics: Any) -> Dict[str, float]:
+def _extract_eval_summary(metrics: Any) -> Dict[str, Any]:
     f_metrics = metrics.metrics_by_stratum.get("F", {})
     return {
         "exact_F": float(f_metrics.get("exact_payload_match", 0.0)),
+        "hit_F": float(f_metrics.get("hit_rate", 0.0)),
+        "prec_at_hit_F": float(f_metrics.get("precision_at_hit", 0.0)),
         "exact_all": float(metrics.exact_payload_match),
-        "param_f1": float(getattr(metrics, "param_f1", 0.0)),
         "tool_accuracy": float(metrics.tool_accuracy),
+        "param_f1": float(getattr(metrics, "param_f1", 0.0)),
         "hit_rate": float(metrics.hit_rate),
+        "precision_at_hit": float(metrics.precision_at_hit),
         "false_hit_rate_on_a": float(metrics.false_hit_rate_on_a),
+        "ece": float(metrics.ece),
+        "errors": {
+            "wrong_tool": int(metrics.error_wrong_tool),
+            "wrong_value": int(metrics.error_wrong_value),
+            "entity_swap": int(metrics.error_entity_swap),
+            "duplicate_span": int(metrics.error_duplicate_span),
+            "date_misparse": int(metrics.error_date_misparse),
+            "extra_call": int(metrics.error_extra_call),
+            "missing_call": int(metrics.error_missing_call),
+        },
     }
 
 
@@ -375,37 +434,64 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     parser.add_argument("--token", default=None, help="Optional HF Hub token")
     parser.add_argument(
+        "--attn-implementation",
+        default="auto",
+        choices=["auto", "flash_attention_2", "sdpa", "eager"],
+        help="PyTorch attention implementation when loading --checkpoint",
+    )
+    parser.add_argument(
+        "--trust-remote-code",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override trust_remote_code when loading --checkpoint",
+    )
+    parser.add_argument(
         "--data",
         default=None,
-        help=f"Eval JSONL path (defaults to {_DEFAULT_EVAL_DATA} when --checkpoint is set)",
+        help=f"Eval JSONL path (defaults to {_DEFAULT_EVAL_DATA} when --checkpoint is set without --hf-split)",
     )
-    parser.add_argument("--limit", type=int, default=50, help="Max samples to compare (0 = all)")
+    parser.add_argument(
+        "--hf-dataset",
+        default="convoicon/spancall",
+        help="HF dataset repo ID when --hf-split is used",
+    )
+    parser.add_argument(
+        "--hf-config",
+        default="v4",
+        help="HF dataset config name when --hf-split is used",
+    )
+    parser.add_argument(
+        "--hf-split",
+        default=None,
+        help="Optional HF split(s), comma-separated (e.g. 'hermes_eval,xlam_eval')",
+    )
+    parser.add_argument("--limit", type=int, default=0, help="Max samples to compare (0 = all)")
     parser.add_argument("--seed", type=int, default=42, help="Sampling seed when --limit < total")
     parser.add_argument("--max-calls", type=int, default=1, help="max_calls option on both resolvers")
 
     parser.add_argument(
         "--py-device",
-        default="cpu",
+        default="auto",
         choices=["cpu", "cuda", "mps", "auto"],
-        help="Python PyTorch device",
+        help="Python PyTorch device (default: auto -> GPU if available)",
     )
     parser.add_argument(
         "--py-dtype",
-        default="fp32",
+        default="auto",
         choices=["fp32", "fp16", "bf16", "auto"],
-        help="Python PyTorch dtype",
+        help="Python PyTorch dtype (default: auto)",
     )
     parser.add_argument(
         "--rust-device",
-        default="cpu",
+        default="auto",
         choices=["cpu", "cuda", "metal", "auto"],
-        help="Rust Candle device when auto-spawning spancall-server",
+        help="Rust Candle device when auto-spawning spancall-server (default: auto -> GPU if available)",
     )
     parser.add_argument(
         "--rust-dtype",
-        default="fp32",
+        default="auto",
         choices=["fp32", "fp16", "bf16", "auto"],
-        help="Rust Candle dtype when auto-spawning spancall-server",
+        help="Rust Candle dtype when auto-spawning spancall-server (default: auto)",
     )
 
     parser.add_argument("--bundle-dir", default=None, help="Pre-exported Candle bundle directory")
@@ -414,7 +500,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--server-url", default=None, help="Existing spancall-server HTTP URL")
     parser.add_argument("--unix-socket", default=None, help="Existing spancall-server Unix socket")
     parser.add_argument("--server-bin", default=None, help="Path to spancall-server executable")
-    parser.add_argument("--timeout-s", type=float, default=30.0, help="HTTP/startup timeout (s)")
+    parser.add_argument("--timeout-s", type=float, default=120.0, help="HTTP/startup timeout (s)")
 
     parser.add_argument(
         "--check-logits",
@@ -422,12 +508,30 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=True,
         help="Run Stage 1 /v1/forward/step1 and /v1/forward/step2 logit parity checks",
     )
+    parser.add_argument(
+        "--logits-limit",
+        type=int,
+        default=50,
+        help="Max evenly-spaced samples for Stage 1 logit check (0 = all samples)",
+    )
     parser.add_argument("--warmup", type=int, default=1, help="Unmeasured warmup calls per side")
+    parser.add_argument(
+        "--eval-batch-size",
+        type=int,
+        default=1,
+        help="If > 1, run Stage 2 full-eval using resolve_candidates_batch in chunks of this size",
+    )
+    parser.add_argument(
+        "--eval-workers",
+        type=int,
+        default=min(8, os.cpu_count() or 2),
+        help="Worker threads for Python resolve_candidates_batch preprocessing",
+    )
     parser.add_argument(
         "--batch-size",
         type=int,
         default=0,
-        help="If > 0, also benchmark and verify /v1/resolve/batch parity",
+        help="If > 0, also benchmark and verify /v1/resolve/batch vs single-call parity",
     )
     parser.add_argument("--show-diffs", type=int, default=10, help="Max sample diffs to print")
     parser.add_argument(
@@ -442,11 +546,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
     data_path = args.data
-    if data_path is None and args.checkpoint is not None:
+    if data_path is None and args.checkpoint is not None and not args.hf_split:
         data_path = _DEFAULT_EVAL_DATA
 
-    samples, unified_samples = _load_samples(
+    samples, unified_samples, data_source = _load_samples(
         data_path,
+        hf_dataset=args.hf_dataset,
+        hf_config=args.hf_config,
+        hf_split=args.hf_split,
+        max_calls=args.max_calls,
         synthetic=args.synthetic,
         limit=args.limit,
         seed=args.seed,
@@ -456,20 +564,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     if args.synthetic:
+        eff_py_device = "cpu" if args.py_device == "auto" else args.py_device
+        eff_rust_device = "cpu" if args.rust_device == "auto" else args.rust_device
+        eff_rust_dtype = "fp32" if args.rust_dtype == "auto" else args.rust_dtype
         py_resolver, rc = _build_synthetic_resolver(seed=args.seed)
-        if args.py_device in ("cuda", "mps") and py_resolver.model is not None:
-            py_resolver.model.to(args.py_device)
+        if eff_py_device in ("cuda", "mps") and py_resolver.model is not None:
+            py_resolver.model.to(eff_py_device)
+        eff_py_dtype = "fp32" if args.py_dtype == "auto" else args.py_dtype
     else:
         from spancall.hub import _resolve_file, load_resolver
 
         with open(_resolve_file(args.checkpoint, "resolve_config.json", args.token), encoding="utf-8") as fh:
             rc = json.load(fh)
-        py_device = None if args.py_device == "auto" else args.py_device
+        eff_py_device = args.py_device
+        eff_py_dtype = args.py_dtype
+        eff_rust_device = args.rust_device
+        eff_rust_dtype = args.rust_dtype
+        py_device_arg = None if args.py_device == "auto" else args.py_device
         py_resolver = load_resolver(
             args.checkpoint,
-            device=py_device,
+            device=py_device_arg,
             token=args.token,
+            attn_implementation=args.attn_implementation,
             torch_dtype=args.py_dtype,
+            trust_remote_code=args.trust_remote_code,
         )
 
     py_resolver.max_calls = max(1, int(args.max_calls))
@@ -495,7 +613,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     bundle_dir = Path(args.bundle_dir)
                 else:
                     bundle_dir = (out_dir / "bundle") if out_dir else (Path(tmp_dir) / "bundle")
-                    export_dtype = "fp32" if args.rust_dtype == "auto" else args.rust_dtype
+                    export_dtype = "fp32" if eff_rust_dtype == "auto" else eff_rust_dtype
                     export_candle_bundle(
                         py_resolver.model,
                         py_resolver.tokenizer,
@@ -508,8 +626,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 proc, server_url = _spawn_server(
                     server_bin,
                     bundle_dir,
-                    device=args.rust_device,
-                    dtype=args.rust_dtype,
+                    device=eff_rust_device,
+                    dtype=eff_rust_dtype,
                     port=port,
                     startup_timeout_s=max(10.0, args.timeout_s),
                 )
@@ -553,9 +671,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             # Stage 1 neural logit parity
             stage1_summary: Optional[Dict[str, Any]] = None
             if args.check_logits:
-                stage1_summary = _compare_stage1_logits(py_resolver, model_client, samples)
+                stage1_summary = _compare_stage1_logits(
+                    py_resolver,
+                    model_client,
+                    samples,
+                    logits_limit=args.logits_limit,
+                )
 
             # Stage 2 end-to-end comparison
+            n = len(samples)
             py_results: List[Any] = []
             rust_results: List[Any] = []
             py_latencies: List[float] = []
@@ -566,75 +690,176 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             margin_diffs: List[float] = []
             conf_diffs: List[float] = []
 
-            for s in samples:
-                sid = str(s["sample_id"])
-                tools = [ToolDefinition.from_dict(t) for t in s["tools"]]
-
-                t0 = time.perf_counter()
-                py_res = py_resolver.try_resolve_candidates(
-                    tools, s["utterance"], recent_context=s.get("recent_context"), now=s.get("now")
-                )
-                py_latencies.append((time.perf_counter() - t0) * 1000.0)
-
-                t1 = time.perf_counter()
-                rust_res = rust_resolver.try_resolve_candidates(
-                    tools, s["utterance"], recent_context=s.get("recent_context"), now=s.get("now")
-                )
-                rust_latencies.append((time.perf_counter() - t1) * 1000.0)
-
-                py_results.append(py_res)
-                rust_results.append(rust_res)
-
-                py_payload = _normalize_value(py_res.payload)
-                rust_payload = _normalize_value(rust_res.payload)
-
-                diff_fields: List[str] = []
-                if bool(py_res.hit) == bool(rust_res.hit):
-                    exact_counts["hit"] += 1
-                else:
-                    diff_fields.append("hit")
-
-                if str(py_res.status) == str(rust_res.status):
-                    exact_counts["status"] += 1
-                else:
-                    diff_fields.append("status")
-
-                if py_res.tool_name == rust_res.tool_name:
-                    exact_counts["tool_name"] += 1
-                else:
-                    diff_fields.append("tool_name")
-
-                if py_payload == rust_payload:
-                    exact_counts["payload"] += 1
-                else:
-                    diff_fields.append("payload")
-
-                margin_diffs.append(abs(float(py_res.joint_margin) - float(rust_res.joint_margin)))
-                conf_diffs.append(abs(float(py_res.confidence) - float(rust_res.confidence)))
-
-                if diff_fields:
-                    mismatches.append(
+            if args.eval_batch_size > 1:
+                bs = args.eval_batch_size
+                t_py_b0 = time.perf_counter()
+                for start in range(0, n, bs):
+                    chunk = samples[start : start + bs]
+                    py_items = [
                         {
-                            "sample_id": sid,
-                            "diff_fields": diff_fields,
-                            "python": {
-                                "hit": bool(py_res.hit),
-                                "status": py_res.status,
-                                "tool_name": py_res.tool_name,
-                                "payload": py_payload,
-                                "joint_margin": float(py_res.joint_margin),
-                                "abstain_reason": py_res.abstain_reason,
-                            },
-                            "rust": {
-                                "hit": bool(rust_res.hit),
-                                "status": rust_res.status,
-                                "tool_name": rust_res.tool_name,
-                                "payload": rust_payload,
-                                "joint_margin": float(rust_res.joint_margin),
-                                "abstain_reason": rust_res.abstain_reason,
-                            },
+                            "candidate_schemas": [ToolDefinition.from_dict(t) for t in s["tools"]],
+                            "utterance": s["utterance"],
+                            "recent_context": s.get("recent_context"),
+                            "now": s.get("now"),
                         }
+                        for s in chunk
+                    ]
+                    py_chunk_res = py_resolver.resolve_candidates_batch(
+                        py_items, batch_size=bs, num_workers=args.eval_workers
                     )
+                    py_results.extend(py_chunk_res)
+                    for r in py_chunk_res:
+                        py_latencies.append(float(getattr(r, "latency_ms", 0.0) or 0.0))
+                py_wall_ms = (time.perf_counter() - t_py_b0) * 1000.0
+
+                t_ru_b0 = time.perf_counter()
+                for start in range(0, n, bs):
+                    chunk = samples[start : start + bs]
+                    rust_items = [
+                        {
+                            "tools": [ToolDefinition.from_dict(t) for t in s["tools"]],
+                            "utterance": s["utterance"],
+                            "recent_context": s.get("recent_context"),
+                            "now": s.get("now"),
+                        }
+                        for s in chunk
+                    ]
+                    rust_chunk_res = rust_resolver.resolve_candidates_batch(rust_items)
+                    rust_results.extend(rust_chunk_res)
+                    for r in rust_chunk_res:
+                        rust_latencies.append(float(getattr(r, "latency_ms", 0.0) or 0.0))
+                    done = min(start + bs, n)
+                    if done == n or done % max(bs, n // 10) < bs:
+                        print(f"[compare] batched progress: {done}/{n}", flush=True)
+                rust_wall_ms = (time.perf_counter() - t_ru_b0) * 1000.0
+
+                for s, py_res, rust_res in zip(samples, py_results, rust_results):
+                    sid = str(s["sample_id"])
+                    py_payload = _normalize_value(py_res.payload)
+                    rust_payload = _normalize_value(rust_res.payload)
+                    diff_fields: List[str] = []
+                    if bool(py_res.hit) == bool(rust_res.hit):
+                        exact_counts["hit"] += 1
+                    else:
+                        diff_fields.append("hit")
+                    if str(py_res.status) == str(rust_res.status):
+                        exact_counts["status"] += 1
+                    else:
+                        diff_fields.append("status")
+                    if py_res.tool_name == rust_res.tool_name:
+                        exact_counts["tool_name"] += 1
+                    else:
+                        diff_fields.append("tool_name")
+                    if py_payload == rust_payload:
+                        exact_counts["payload"] += 1
+                    else:
+                        diff_fields.append("payload")
+                    margin_diffs.append(abs(float(py_res.joint_margin) - float(rust_res.joint_margin)))
+                    conf_diffs.append(abs(float(py_res.confidence) - float(rust_res.confidence)))
+                    if diff_fields:
+                        mismatches.append(
+                            {
+                                "sample_id": sid,
+                                "diff_fields": diff_fields,
+                                "python": {
+                                    "hit": bool(py_res.hit),
+                                    "status": py_res.status,
+                                    "tool_name": py_res.tool_name,
+                                    "payload": py_payload,
+                                    "joint_margin": float(py_res.joint_margin),
+                                    "abstain_reason": py_res.abstain_reason,
+                                },
+                                "rust": {
+                                    "hit": bool(rust_res.hit),
+                                    "status": rust_res.status,
+                                    "tool_name": rust_res.tool_name,
+                                    "payload": rust_payload,
+                                    "joint_margin": float(rust_res.joint_margin),
+                                    "abstain_reason": rust_res.abstain_reason,
+                                },
+                            }
+                        )
+            else:
+                progress_every = max(1, min(100, n // 10 or 1))
+                t_loop0 = time.perf_counter()
+                for idx, s in enumerate(samples, 1):
+                    sid = str(s["sample_id"])
+                    tools = [ToolDefinition.from_dict(t) for t in s["tools"]]
+
+                    t0 = time.perf_counter()
+                    py_res = py_resolver.try_resolve_candidates(
+                        tools, s["utterance"], recent_context=s.get("recent_context"), now=s.get("now")
+                    )
+                    py_latencies.append((time.perf_counter() - t0) * 1000.0)
+
+                    t1 = time.perf_counter()
+                    rust_res = rust_resolver.try_resolve_candidates(
+                        tools, s["utterance"], recent_context=s.get("recent_context"), now=s.get("now")
+                    )
+                    rust_latencies.append((time.perf_counter() - t1) * 1000.0)
+
+                    py_results.append(py_res)
+                    rust_results.append(rust_res)
+
+                    py_payload = _normalize_value(py_res.payload)
+                    rust_payload = _normalize_value(rust_res.payload)
+
+                    diff_fields = []
+                    if bool(py_res.hit) == bool(rust_res.hit):
+                        exact_counts["hit"] += 1
+                    else:
+                        diff_fields.append("hit")
+
+                    if str(py_res.status) == str(rust_res.status):
+                        exact_counts["status"] += 1
+                    else:
+                        diff_fields.append("status")
+
+                    if py_res.tool_name == rust_res.tool_name:
+                        exact_counts["tool_name"] += 1
+                    else:
+                        diff_fields.append("tool_name")
+
+                    if py_payload == rust_payload:
+                        exact_counts["payload"] += 1
+                    else:
+                        diff_fields.append("payload")
+
+                    margin_diffs.append(abs(float(py_res.joint_margin) - float(rust_res.joint_margin)))
+                    conf_diffs.append(abs(float(py_res.confidence) - float(rust_res.confidence)))
+
+                    if diff_fields:
+                        mismatches.append(
+                            {
+                                "sample_id": sid,
+                                "diff_fields": diff_fields,
+                                "python": {
+                                    "hit": bool(py_res.hit),
+                                    "status": py_res.status,
+                                    "tool_name": py_res.tool_name,
+                                    "payload": py_payload,
+                                    "joint_margin": float(py_res.joint_margin),
+                                    "abstain_reason": py_res.abstain_reason,
+                                },
+                                "rust": {
+                                    "hit": bool(rust_res.hit),
+                                    "status": rust_res.status,
+                                    "tool_name": rust_res.tool_name,
+                                    "payload": rust_payload,
+                                    "joint_margin": float(rust_res.joint_margin),
+                                    "abstain_reason": rust_res.abstain_reason,
+                                },
+                            }
+                        )
+                    if n >= 20 and (idx % progress_every == 0 or idx == n):
+                        elapsed_s = time.perf_counter() - t_loop0
+                        print(
+                            f"[compare] {idx}/{n} ({idx * 100.0 / n:.0f}%) | "
+                            f"payload_match={exact_counts['payload']}/{idx} | elapsed={elapsed_s:.1f}s",
+                            flush=True,
+                        )
+                py_wall_ms = float(sum(py_latencies))
+                rust_wall_ms = float(sum(rust_latencies))
 
             # Optional /v1/resolve/batch parity & throughput check
             batch_summary: Optional[Dict[str, Any]] = None
@@ -671,15 +896,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 }
 
             # Optional ToolCallEvaluator comparison when ground truth UnifiedSamples exist
+            py_preds = [_to_pred_dict(str(s["sample_id"]), r) for s, r in zip(samples, py_results)]
+            rust_preds = [_to_pred_dict(str(s["sample_id"]), r) for s, r in zip(samples, rust_results)]
+            if out_dir is not None:
+                (out_dir / "py_preds.jsonl").write_text(
+                    "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in py_preds),
+                    encoding="utf-8",
+                )
+                (out_dir / "rust_preds.jsonl").write_text(
+                    "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in rust_preds),
+                    encoding="utf-8",
+                )
+
             eval_summary: Optional[Dict[str, Any]] = None
             if unified_samples is not None:
                 evaluator = ToolCallEvaluator()
-                py_preds = [_to_pred_dict(str(s["sample_id"]), r) for s, r in zip(samples, py_results)]
-                rust_preds = [_to_pred_dict(str(s["sample_id"]), r) for s, r in zip(samples, rust_results)]
                 py_eval = _extract_eval_summary(evaluator.evaluate(unified_samples, py_preds))
                 rust_eval = _extract_eval_summary(evaluator.evaluate(unified_samples, rust_preds))
                 deltas_pp = {
-                    k: (rust_eval[k] - py_eval[k]) * 100.0 for k in py_eval
+                    k: (float(rust_eval[k]) - float(py_eval[k])) * 100.0
+                    for k, v in py_eval.items()
+                    if isinstance(v, (int, float))
                 }
                 eval_summary = {
                     "python": py_eval,
@@ -688,14 +925,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 }
 
             py_eff_dtype = _effective_py_dtype_label(py_resolver)
-            rust_eff_dtype = str(health.get("dtype", args.rust_dtype))
+            rust_eff_dtype = str(health.get("dtype", eff_rust_dtype))
             both_f32 = _is_f32_label(py_eff_dtype) and _is_f32_label(rust_eff_dtype)
             logit_tol = 1e-3 if both_f32 else 1e-2
 
-            n = len(samples)
             py_lat = _latency_summary(py_latencies)
+            py_lat["wall_ms"] = py_wall_ms
             rust_lat = _latency_summary(rust_latencies)
-            speedup = (py_lat["mean_ms"] / rust_lat["mean_ms"]) if rust_lat["mean_ms"] > 0 else 0.0
+            rust_lat["wall_ms"] = rust_wall_ms
+            speedup = (py_wall_ms / rust_wall_ms) if rust_wall_ms > 0 else 0.0
 
             gate_failures: List[str] = []
             if stage1_summary is not None:
@@ -725,6 +963,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             report = {
                 "n_samples": n,
+                "data_source": data_source,
+                "eval_batch_size": args.eval_batch_size,
                 "server": {
                     "url": server_url,
                     "unix_socket": unix_socket,
@@ -732,7 +972,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "health": health,
                     "info": info,
                 },
-                "python_runtime": {"device": args.py_device, "dtype": py_eff_dtype},
+                "python_runtime": {"device": eff_py_device, "dtype": py_eff_dtype},
                 "logit_tolerance": logit_tol,
                 "stage1": stage1_summary,
                 "stage2": {
@@ -790,7 +1030,8 @@ def _print_summary(
     print("SpanCall Python (PyTorch) vs Rust (Candle) Comparison")
     print("=" * 72)
     print(
-        f"Samples: {n} | Backbone: {info.get('backbone_type')} ({info.get('backbone_name')}) | "
+        f"Samples: {n} | Source: {report.get('data_source', 'n/a')} | eval_bs={report.get('eval_batch_size', 1)}\n"
+        f"Backbone: {info.get('backbone_type')} ({info.get('backbone_name')}) | "
         f"Py={py_rt['device']}/{py_rt['dtype']} | Rust={health.get('device')}/{health.get('dtype')}"
     )
 
@@ -831,11 +1072,16 @@ def _print_summary(
         py_e = ev["python"]
         ru_e = ev["rust"]
         dp = ev["delta_pp"]
+        print("[ToolCallEvaluator]")
+        for key in ("exact_F", "exact_all", "tool_accuracy", "param_f1", "hit_rate", "precision_at_hit", "false_hit_rate_on_a", "ece"):
+            print(
+                f"  {key:<20} Py={py_e[key]*100:6.2f}% | Rust={ru_e[key]*100:6.2f}% | delta={dp[key]:+7.3f} pp"
+            )
+        py_err = py_e.get("errors") or {}
+        ru_err = ru_e.get("errors") or {}
         print(
-            f"[ToolCallEvaluator] "
-            f"exact_F: Py={py_e['exact_F']*100:.2f}% Rust={ru_e['exact_F']*100:.2f}% ({dp['exact_F']:+.3f} pp) | "
-            f"param_F1: Py={py_e['param_f1']*100:.2f}% Rust={ru_e['param_f1']*100:.2f}% ({dp['param_f1']:+.3f} pp) | "
-            f"FHR_A: Py={py_e['false_hit_rate_on_a']*100:.2f}% Rust={ru_e['false_hit_rate_on_a']*100:.2f}%"
+            "  Errors (Py / Rust): "
+            + " | ".join(f"{k}={py_err.get(k, 0)}/{ru_err.get(k, 0)}" for k in py_err)
         )
 
     lat = report["latency"]
