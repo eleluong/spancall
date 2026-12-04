@@ -69,7 +69,6 @@ notebooks/*_agentic*.ipynb
 notebooks/spancall_lean_v3_train_eval.ipynb
 
 # W&B local run dirs / offline sync cache
-wandb/
 .jupyter/
 
 # Editors & IDEs
@@ -98,6 +97,22 @@ weights/
 *.bin
 *.safetensors
 *.onnx
+*.gguf
+
+# Rust / Cargo
+target/
+rust/target/
+**/*.rs.bk
+*.pdb
+
+# Parity / server runtime artifacts
+*.sock
+*.tmp
+*.bak
+results/rust_python_parity*/
+results/candle_*/
+results/fair_eval_rust_vs_py/
+results/*.tar.gz
 
 # ML Experiment Tracking & Logging
 wandb/

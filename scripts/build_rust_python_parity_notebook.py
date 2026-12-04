@@ -60,7 +60,8 @@ Interactive notebook for end-to-end verification and benchmarking between Python
     ),
     _md("## 0. Environment Bootstrap & Configuration"),
     _code(
-        """import json
+        """import importlib.util
+import json
 import os
 import platform
 import shutil
@@ -73,7 +74,28 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 IS_COLAB = "COLAB_RELEASE_TAG" in os.environ
 GIT_REPO_URL = "https://github.com/eleluong/spancall.git"
 GIT_BRANCH = "main"
-INSTALL_RUST_IF_MISSING = False  # Set True on fresh Colab/Linux runtimes without cargo
+AUTO_INSTALL_MISSING_DEPS = True   # Installs missing deps without touching pre-installed torch
+INSTALL_RUST_IF_MISSING = False    # Set True on fresh Colab/Linux runtimes without cargo
+
+
+def run_cmd(cmd, *, cwd=None, env=None):
+    \"\"\"Run a subprocess while streaming stdout/stderr directly into Jupyter cell output.\"\"\"
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"Command failed (exit {rc}): {' '.join(cmd)}")
+
 
 # Ensure ~/.cargo/bin is visible when Jupyter inherits a minimal PATH.
 cargo_bin = Path.home() / ".cargo" / "bin"
@@ -89,22 +111,32 @@ elif (cwd / "spancall" / "spancall" / "__init__.py").is_file():
     PROJECT_ROOT = cwd / "spancall"
 else:
     print(f"Cloning repository from {GIT_REPO_URL} (branch={GIT_BRANCH})...")
-    subprocess.check_call(["git", "clone", "--branch", GIT_BRANCH, GIT_REPO_URL])
+    run_cmd(["git", "clone", "--branch", GIT_BRANCH, GIT_REPO_URL])
     PROJECT_ROOT = cwd / "spancall"
 
 os.chdir(PROJECT_ROOT)
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-if IS_COLAB:
-    subprocess.check_call([
-        sys.executable, "-m", "pip", "install", "-q", "-e", ".[model,data,agent]",
-        "transformers>=5.20", "safetensors", "pytest",
-    ])
+if AUTO_INSTALL_MISSING_DEPS:
+    _pkg_map = {
+        "jinja2": "jinja2>=3.1.0",
+        "yaml": "PyYAML>=6.0",
+        "pydantic": "pydantic>=2.0.0",
+        "safetensors": "safetensors",
+        "transformers": "transformers>=4.40.0",
+        "pytest": "pytest>=7.0.0",
+    }
+    _missing = [pkg for mod, pkg in _pkg_map.items() if importlib.util.find_spec(mod) is None]
+    if _missing:
+        print("Installing missing Python packages:", _missing)
+        run_cmd([sys.executable, "-m", "pip", "install", "-q", *_missing])
+    if importlib.util.find_spec("spancall") is None:
+        run_cmd([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", "."])
 
 if shutil.which("cargo") is None and INSTALL_RUST_IF_MISSING:
     print("Installing Rust toolchain via rustup...")
-    subprocess.check_call([
+    run_cmd([
         "sh", "-c", "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"
     ])
     os.environ["PATH"] = f"{cargo_bin}:{os.environ.get('PATH', '')}"
@@ -112,9 +144,11 @@ if shutil.which("cargo") is None and INSTALL_RUST_IF_MISSING:
 import torch
 
 CARGO_BIN = shutil.which("cargo")
+_has_pytest = importlib.util.find_spec("pytest") is not None
 print(f"Project root : {PROJECT_ROOT}")
 print(f"Python       : {sys.executable} ({platform.python_version()})")
 print(f"PyTorch      : {torch.__version__} (cuda={torch.cuda.is_available()}, mps={getattr(torch.backends, 'mps', None) is not None and torch.backends.mps.is_available()})")
+print(f"pytest       : {'OK' if _has_pytest else 'MISSING'}")
 print(f"Cargo        : {CARGO_BIN or 'NOT FOUND'}")
 """
     ),
@@ -192,7 +226,7 @@ if not EXISTING_SERVER_URL and not EXISTING_UNIX_SOCKET:
     if EFFECTIVE_CARGO_FEATURES:
         build_cmd.extend(["--features", EFFECTIVE_CARGO_FEATURES])
     print("Building spancall-server:", " ".join(build_cmd))
-    subprocess.check_call(build_cmd, cwd=str(PROJECT_ROOT / "rust"))
+    run_cmd(build_cmd, cwd=str(PROJECT_ROOT / "rust"))
     target_sub = "release" if CARGO_PROFILE == "release" else "debug"
     SERVER_BIN = str(PROJECT_ROOT / "rust" / "target" / target_sub / "spancall-server")
     print(f"Built server binary: {SERVER_BIN}")
@@ -201,7 +235,7 @@ else:
 
 if RUN_UNIT_TESTS:
     print("\\nRunning Python export & remote client tests...")
-    subprocess.check_call([sys.executable, "-m", "pytest", "tests/test_candle_export_and_remote.py"], cwd=str(PROJECT_ROOT))
+    run_cmd([sys.executable, "-m", "pytest", "-v", "tests/test_candle_export_and_remote.py"], cwd=str(PROJECT_ROOT))
 """
     ),
     _md("## 2. Stage 1 — Export Golden Fixtures & Run Rust Workspace Parity Tests"),
@@ -233,7 +267,7 @@ if RUN_RUST_FIXTURE_TESTS:
     test_env = dict(os.environ)
     test_env["SPANCALL_PARITY_DIR"] = PARITY_DIR
     print("\\nRunning cargo test --workspace with SPANCALL_PARITY_DIR set...")
-    subprocess.check_call(
+    run_cmd(
         [CARGO_BIN, "test", "--workspace", "--", "--nocapture"],
         cwd=str(PROJECT_ROOT / "rust"),
         env=test_env,
@@ -285,12 +319,7 @@ if STRICT_GATES:
     cmp_cmd.append("--strict")
 
 print("Running:", " ".join(cmp_cmd))
-proc = subprocess.run(cmp_cmd, cwd=str(PROJECT_ROOT), text=True, capture_output=True)
-print(proc.stdout)
-if proc.stderr:
-    print(proc.stderr, file=sys.stderr)
-if proc.returncode != 0:
-    raise RuntimeError(f"compare_rust_python.py exited with code {proc.returncode}")
+run_cmd(cmp_cmd, cwd=str(PROJECT_ROOT))
 
 if BUNDLE_DIR is None and (Path(OUT_DIR) / "bundle").is_dir():
     BUNDLE_DIR = str(Path(OUT_DIR) / "bundle")
