@@ -190,7 +190,7 @@ ModelInput {
 }
 ```
 
-Batching: bucket by length (64/128/256/512), pad to bucket, dynamic batching window ≤ 2 ms. `meta` stays on CPU and rides along to post-process.
+Batching: bucket by length (64/128/256/512), pad to bucket, dynamic batching window ≤ 2 ms. `meta` stays on CPU and rides along to post-process. In the Rust server ([`spancall-pipeline`](../rust/crates/spancall-pipeline/src/resolver.rs)) the equivalent for multi-call Step-2 is `resolve_many_focused`: calls are prepared up front, length-sorted, and packed into buckets whose `rows × padded_len ≤ max_tokens_per_batch`, right-padded with `pad_token_id`; each bucket runs one backbone forward and per-row pointer heads.
 
 ## P-Train. Training-time use of the same code
 
@@ -230,7 +230,7 @@ For each selected tool `t` and parameter `k`:
 ## Q3. Joint Assignment (exclusivity and swap safety)
 
 Per call:
-1. Search all combinations of the per-param top-3 lists (≤ 3^K; K≤8 ⇒ ≤ 6561, with pruning ≪ that), maximizing `Σ log p`.
+1. Search all combinations of the per-param top-3 lists (≤ 3^K; K≤8 ⇒ ≤ 6561, with pruning ≪ that), maximizing `Σ log p`. The Rust [`LeanJointDecoder`](../rust/crates/spancall-pipeline/src/decode.rs) uses a best-first search capped at `joint_search_max_nodes`; if the cap is hit before proving the k-th best, it sets `last_budget_exhausted` (`joint_budget_exhausted` feature) and treats `Δ_joint` as a lower bound.
 2. **Constraints:** (a) params in the same entity class cannot share an utterance span; (b) a span cannot be partially overlapped by another param's span (overlap ⇒ invalid unless nested spans are declared allowed); (c) optional schema-declared pairwise rules (`origin ≠ destination`, `start < end`).
 3. Take best `a*` and second best `a²`. `Δ_joint = score(a*) − score(a²)`. Tie → deterministic order (lexicographic by candidate tuple), still `Δ_joint = 0` ⇒ gate rejects.
 4. H7 scores for each chosen pair `P_consistent(k,l)` computed here (tiny MLP over pooled spans).
@@ -342,6 +342,7 @@ Status legend: ✅ implemented+tested · 🚧 partial · ⬜ not started.
 | Gemma template | ⬜ | [chat_template_gemma4.jinja](chat_template_gemma4.jinja) has header date only | pin upstream source/version; byte-exact emitter-vs-template test (Q9.1) |
 | Gate (Q8) | ✅ | `gate_tool_call` in `span_template` + `LeanResolver` confidence thresholds (`call_min_prob`, `call_min_prob_ratio`, `tool_call_threshold`, `min_joint_margin`) | — |
 | Post-process (Q1–Q7) | ⬜ | none | whole module |
+| Rust pipeline port (P0–Q9) | 🚧 | [`rust/crates/spancall-pipeline`](../rust/crates/spancall-pipeline/src/lib.rs) implements sanitize/template/candidate-masks/cast/decode/context/schema natively (parity-tested against Python via `SPANCALL_PARITY_DIR`, tol `1e-3`); batched Step-2 (`forward_step2_ragged`), `400`/`503` HTTP status semantics, best-first joint search + `joint_budget_exhausted`, and `now_fallback` are done; unit coverage in [`tests/unit_tests.rs`](../rust/crates/spancall-pipeline/tests/unit_tests.rs) | Q7 grounding verifiers, Q9 Gemma emitter not yet ported |
 
 ---
 

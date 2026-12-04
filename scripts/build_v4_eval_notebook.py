@@ -221,7 +221,7 @@ def _res_to_pred_dict(s, res):
     _md("## 2. HF `v4` Held-Out Two-Step Evaluation (`hermes_agent_traces_eval`, `hermes_eval`, `xlam_eval`)"),
     _code(
         """from datasets import load_dataset
-from spancall.data.schema import UnifiedSample
+from spancall.data.schema import UnifiedSample, hf_row_to_sample_dict
 from spancall.eval.llm_parity import latency_percentiles
 from spancall.eval.toolcall.evaluator import ToolCallEvaluator
 
@@ -250,7 +250,7 @@ else:
         ds_ev = ds_ev.filter(lambda x: x["n_calls"] <= 1)
         if MAX_V4_EVAL_ROWS and len(ds_ev) > MAX_V4_EVAL_ROWS:
             ds_ev = ds_ev.select(range(MAX_V4_EVAL_ROWS))
-        samples = [UnifiedSample.from_dict(json.loads(raw)) for raw in ds_ev["payload_json"]]
+        samples = [UnifiedSample.from_hf_row(row) for row in ds_ev]
         if not samples:
             continue
         batch_in = [
@@ -355,8 +355,8 @@ else:
                 print(f"[v3.3-eval] HF split {_sp} unavailable ({_exc}) — skipped")
                 continue
             with _dst.open("w", encoding="utf-8") as _fh:
-                for _raw in _ds["payload_json"]:
-                    _fh.write(_raw.rstrip("\\n") + "\\n")
+                for _row in _ds:
+                    _fh.write(json.dumps(hf_row_to_sample_dict(_row), ensure_ascii=False) + "\\n")
             print(f"[v3.3-eval] Exported {_sp:<26} n={len(_ds):>5} -> {_dst}")
         subprocess.run(
             [

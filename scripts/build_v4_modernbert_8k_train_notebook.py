@@ -245,8 +245,7 @@ for src in DATA_SOURCES:
     ),
     _md("## 3. 8K Tensorization (`tensorize_sample_lean` @ `MAX_SEQ_LEN=8192`)"),
     _code(
-        """os.environ["TOKENIZERS_PARALLELISM"] = "false"  # Prevent Rust Rayon thread contention across forked workers
-from collections import Counter
+        """from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 import multiprocessing
 import time
@@ -255,7 +254,7 @@ from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 
 from span_template.sanitize import SPECIAL_MARKER_TOKENS
-from spancall.data.schema import UnifiedSample
+from spancall.data.schema import UnifiedSample, hf_row_to_sample_dict
 from spancall.lean.tensorize import ToolPool, has_positive_targets, tensorize_sample_lean
 from spancall.model.masks import CandidateMaskBuilder
 
@@ -295,8 +294,8 @@ for src in DATA_SOURCES:
     # Match v3.3 softmax CE: keep 1-call rows only
     ds_tr = train_datasets[src].filter(lambda x: x["n_calls"] == 1)
     ds_dv = dev_datasets[src].filter(lambda x: x["n_calls"] == 1)
-    tr_l = ds_tr["payload_json"]
-    dv_l = ds_dv["payload_json"]
+    tr_l = [json.dumps(hf_row_to_sample_dict(r), ensure_ascii=False) for r in ds_tr]
+    dv_l = [json.dumps(hf_row_to_sample_dict(r), ensure_ascii=False) for r in ds_dv]
     print(f"Source {src:<20} (1-call): train_rows={len(tr_l):6d} | dev_rows={len(dv_l):5d}")
     train_by_source[src] = tr_l
     if dv_l:
@@ -582,7 +581,7 @@ for src in DATA_SOURCES:
     ds_ev = ds_ev.filter(lambda x: x["n_calls"] <= 1)
     if MAX_V4_EVAL_ROWS and len(ds_ev) > MAX_V4_EVAL_ROWS:
         ds_ev = ds_ev.select(range(MAX_V4_EVAL_ROWS))
-    samples = [UnifiedSample.from_dict(json.loads(raw)) for raw in ds_ev["payload_json"]]
+    samples = [UnifiedSample.from_hf_row(row) for row in ds_ev]
     if not samples:
         continue
     batch_in = [
@@ -663,8 +662,8 @@ else:
                 print(f"[v3.3-eval] HF split {_sp} unavailable ({_exc}) — skipped")
                 continue
             with _dst.open("w", encoding="utf-8") as _fh:
-                for _raw in _ds["payload_json"]:
-                    _fh.write(_raw.rstrip("\\n") + "\\n")
+                for _row in _ds:
+                    _fh.write(json.dumps(hf_row_to_sample_dict(_row), ensure_ascii=False) + "\\n")
             print(f"[v3.3-eval] Exported {_sp:<26} n={len(_ds):>5} -> {_dst}")
         subprocess.run(
             [
