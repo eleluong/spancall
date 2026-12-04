@@ -606,7 +606,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         from spancall.hub import _resolve_file, load_resolver
 
-        with open(_resolve_file(args.checkpoint, "resolve_config.json", args.token), encoding="utf-8") as fh:
+        hf_token = args.token or os.environ.get("HF_TOKEN") or None
+        with open(_resolve_file(args.checkpoint, "resolve_config.json", hf_token), encoding="utf-8") as fh:
             rc = json.load(fh)
         eff_py_device = args.py_device
         eff_py_dtype = args.py_dtype
@@ -616,7 +617,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         py_resolver = load_resolver(
             args.checkpoint,
             device=py_device_arg,
-            token=args.token,
+            token=hf_token,
             attn_implementation=args.attn_implementation,
             torch_dtype=args.py_dtype,
             trust_remote_code=args.trust_remote_code,

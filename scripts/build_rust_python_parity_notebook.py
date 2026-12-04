@@ -434,8 +434,6 @@ if MODE == "synthetic":
     cmp_cmd.append("--synthetic")
 else:
     cmp_cmd.extend(["--checkpoint", CHECKPOINT_SOURCE])
-    if HF_TOKEN:
-        cmp_cmd.extend(["--token", HF_TOKEN])
     if TRUST_REMOTE_CODE is True:
         cmp_cmd.append("--trust-remote-code")
     elif TRUST_REMOTE_CODE is False:

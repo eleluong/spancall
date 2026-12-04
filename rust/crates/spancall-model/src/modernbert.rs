@@ -119,15 +119,17 @@ impl RotaryEmbedding {
             .map(|i| 1.0_f32 / rope_theta.powf(i as f64 / dim as f64) as f32)
             .collect();
         let inv_freq_len = inv_freq.len();
-        let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?.to_dtype(dtype)?;
+        // Compute positions, freqs, sin, and cos in F32 before casting to `dtype`:
+        // BF16 has only 7 mantissa bits and quantizes integer positions > 256.
+        let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?;
         let max_seq_len = config.max_position_embeddings;
         let t = Tensor::arange(0u32, max_seq_len as u32, dev)?
-            .to_dtype(dtype)?
+            .to_dtype(DType::F32)?
             .reshape((max_seq_len, 1))?;
         let freqs = t.matmul(&inv_freq)?;
         Ok(Self {
-            sin: freqs.sin()?,
-            cos: freqs.cos()?,
+            sin: freqs.sin()?.to_dtype(dtype)?,
+            cos: freqs.cos()?.to_dtype(dtype)?,
         })
     }
 
@@ -187,7 +189,7 @@ impl ModernBertAttention {
         let q = (q * scale)?;
         let att = q.matmul(&k.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
         let att = att.broadcast_add(attention_mask)?;
-        let att = softmax(&att, D::Minus1)?;
+        let att = softmax(&att.to_dtype(DType::F32)?, D::Minus1)?.to_dtype(hidden_states.dtype())?;
         let xs = att.matmul(&v)?;
         let xs = xs.transpose(1, 2)?.contiguous()?.reshape((b, seq_len, d))?;
         xs.apply(&self.proj)
