@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import json
 from typing import Any, Dict, List, Mapping, Optional, Type
 
 
@@ -249,3 +250,43 @@ class UnifiedSample:
             split=_enum_of(Split, d.get("split") or Split.TRAIN.value),
             metadata=dict(d.get("metadata") or {}),
         )
+
+    @classmethod
+    def from_hf_row(cls, row: Mapping[str, Any]) -> "UnifiedSample":
+        """Deserialize a Hugging Face Parquet row (transparent schema or legacy ``payload_json``)."""
+        return cls.from_dict(hf_row_to_sample_dict(row))
+
+
+def hf_row_to_sample_dict(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """Convert a Hugging Face ``convoicon/spancall`` row into a canonical ``UnifiedSample`` dict.
+
+    Supports both the transparent column schema (``utterance``, ``tools_json``,
+    ``ground_truth_calls_json``, ``recent_context``, ``target_spans_json``,
+    ``metadata_json``) and legacy configs that store a single ``payload_json`` blob.
+    """
+    legacy = row.get("payload_json")
+    if legacy:
+        return json.loads(legacy) if isinstance(legacy, str) else dict(legacy)
+
+    def _loads(val: Any, default: Any) -> Any:
+        if val is None:
+            return default
+        if isinstance(val, str):
+            return json.loads(val) if val.strip() else default
+        return val
+
+    raw_rc = row.get("recent_context") or []
+    recent_context = [dict(r) for r in raw_rc]
+    return {
+        "sample_id": str(row.get("sample_id") or ""),
+        "source_dataset": str(row.get("source_dataset") or ""),
+        "utterance": str(row.get("utterance") or ""),
+        "tools": _loads(row.get("tools_json"), []),
+        "ground_truth_calls": _loads(row.get("ground_truth_calls_json"), []),
+        "recent_context": recent_context,
+        "current_time_iso": row.get("current_time_iso"),
+        "stratum": str(row.get("stratum") or Stratum.F.value),
+        "target_spans": _loads(row.get("target_spans_json"), {}),
+        "split": str(row.get("split") or Split.TRAIN.value),
+        "metadata": _loads(row.get("metadata_json"), {}),
+    }

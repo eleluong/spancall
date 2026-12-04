@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Build ``notebooks/spancall_rust_python_parity.ipynb``.
+
+Generates a Colab/Jupyter-compatible parity & comparison notebook for testing
+Python ``LeanResolver`` (PyTorch) against Rust ``spancall-server`` (Candle):
+
+1. **Environment & Hardware Setup** (local macOS/Linux or Colab, plus optional Rust toolchain).
+2. **Stage 0 — Build ``spancall-server`` & Unit Tests** (``cargo build`` + ``pytest``).
+3. **Stage 1 — Golden Fixtures & Rust Parity Tests** (``export_parity_fixtures`` + ``SPANCALL_PARITY_DIR=... cargo test``).
+4. **Stage 2 — Live Python vs Rust Server Comparison** (``scripts/compare_rust_python.py``).
+5. **Report Tables, Mismatch Inspector & Latency Charts**.
+6. **Interactive Single-Utterance Playground**.
+
+Usage::
+
+    .venv/bin/python scripts/build_rust_python_parity_notebook.py
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+
+def _md(text: str) -> Dict[str, Any]:
+    return {
+        "cell_type": "markdown",
+        "metadata": {},
+        "source": [line + "\n" for line in text.rstrip("\n").splitlines()],
+    }
+
+
+def _code(text: str) -> Dict[str, Any]:
+    return {
+        "cell_type": "code",
+        "execution_count": None,
+        "metadata": {},
+        "outputs": [],
+        "source": [line + "\n" for line in text.rstrip("\n").splitlines()],
+    }
+
+
+CELLS: List[Dict[str, Any]] = [
+    _md(
+        """# SpanCall — Rust (Candle) vs Python (PyTorch) Parity & Comparison Suite
+
+Interactive notebook for end-to-end verification and benchmarking between Python `LeanResolver` (PyTorch) and Rust `spancall-server` (Candle):
+
+1. **Stage 0 — Build & Unit Tests:** Compiles `spancall-server` for CPU / Apple Metal / CUDA and runs `tests/test_candle_export_and_remote.py`.
+2. **Stage 1 — Golden Fixture Parity:** Exports a Candle bundle + PyTorch golden traces via `scripts/export_parity_fixtures.py` and runs `SPANCALL_PARITY_DIR=... cargo test --workspace` (`parity_test.rs` + `pipeline_parity_test.rs`).
+3. **Stage 2 — Live Server Comparison:** Runs `scripts/compare_rust_python.py` against a live `spancall-server` (checking `H1`/`H3` logit parity, `/v1/resolve` agreement, `/v1/resolve/batch` parity, `ToolCallEvaluator` deltas, and stage-by-stage latencies).
+4. **Tables & Charts:** Renders Stage 1 / Stage 2 / `ToolCallEvaluator` tables, mismatch diffs, and latency charts.
+5. **Interactive Playground:** Test custom utterances, tools, and recent context side-by-side."""
+    ),
+    _md("## 0. Environment Bootstrap & Configuration"),
+    _code(
+        """import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+IS_COLAB = "COLAB_RELEASE_TAG" in os.environ
+GIT_REPO_URL = "https://github.com/eleluong/spancall.git"
+GIT_BRANCH = "main"
+INSTALL_RUST_IF_MISSING = False  # Set True on fresh Colab/Linux runtimes without cargo
+
+# Ensure ~/.cargo/bin is visible when Jupyter inherits a minimal PATH.
+cargo_bin = Path.home() / ".cargo" / "bin"
+if cargo_bin.is_dir() and str(cargo_bin) not in os.environ.get("PATH", ""):
+    os.environ["PATH"] = f"{cargo_bin}:{os.environ.get('PATH', '')}"
+
+cwd = Path.cwd().resolve()
+if (cwd / "spancall" / "__init__.py").is_file():
+    PROJECT_ROOT = cwd
+elif (cwd.parent / "spancall" / "__init__.py").is_file():
+    PROJECT_ROOT = cwd.parent
+elif (cwd / "spancall" / "spancall" / "__init__.py").is_file():
+    PROJECT_ROOT = cwd / "spancall"
+else:
+    print(f"Cloning repository from {GIT_REPO_URL} (branch={GIT_BRANCH})...")
+    subprocess.check_call(["git", "clone", "--branch", GIT_BRANCH, GIT_REPO_URL])
+    PROJECT_ROOT = cwd / "spancall"
+
+os.chdir(PROJECT_ROOT)
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+if IS_COLAB:
+    subprocess.check_call([
+        sys.executable, "-m", "pip", "install", "-q", "-e", ".[model,data,agent]",
+        "transformers>=5.20", "safetensors", "pytest",
+    ])
+
+if shutil.which("cargo") is None and INSTALL_RUST_IF_MISSING:
+    print("Installing Rust toolchain via rustup...")
+    subprocess.check_call([
+        "sh", "-c", "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"
+    ])
+    os.environ["PATH"] = f"{cargo_bin}:{os.environ.get('PATH', '')}"
+
+import torch
+
+CARGO_BIN = shutil.which("cargo")
+print(f"Project root : {PROJECT_ROOT}")
+print(f"Python       : {sys.executable} ({platform.python_version()})")
+print(f"PyTorch      : {torch.__version__} (cuda={torch.cuda.is_available()}, mps={getattr(torch.backends, 'mps', None) is not None and torch.backends.mps.is_available()})")
+print(f"Cargo        : {CARGO_BIN or 'NOT FOUND'}")
+"""
+    ),
+    _code(
+        """# --- Mode & Model Selection ---
+MODE = "synthetic"  # "synthetic" (offline tiny ModernBERT, no downloads) | "checkpoint"
+CHECKPOINT_SOURCE = "convoicon/spancall-lean-v4-modernbert-8k"
+HF_TOKEN = os.environ.get("HF_TOKEN") or None
+
+# --- Dataset & Sampling ---
+DATA_PATH = str(PROJECT_ROOT / "data" / "eval_v3_3" / "fair_eval_combined.jsonl")
+LIMIT = 50          # Number of samples to compare (0 = full split)
+SEED = 42
+MAX_CALLS = 1
+WARMUP = 1
+BATCH_SIZE = 2      # > 0 also benchmarks and checks /v1/resolve/batch parity
+
+# --- Device & Precision ---
+if MODE == "synthetic":
+    PY_DEVICE = "cpu"
+    PY_DTYPE = "fp32"
+    RUST_DEVICE = "cpu"
+    RUST_DTYPE = "fp32"
+else:
+    _has_cuda = torch.cuda.is_available()
+    _has_mps = getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available()
+    PY_DEVICE = "cuda" if _has_cuda else ("mps" if _has_mps else "cpu")
+    PY_DTYPE = "bf16" if (_has_cuda and getattr(torch.cuda, "is_bf16_supported", lambda: False)()) else ("fp16" if (_has_cuda or _has_mps) else "fp32")
+    RUST_DEVICE = "cuda" if _has_cuda else ("metal" if _has_mps else "cpu")
+    RUST_DTYPE = PY_DTYPE
+
+# --- Rust Server Build / Connection ---
+CARGO_PROFILE = "release"       # "release" | "debug"
+CARGO_FEATURES = ""             # "" = auto from RUST_DEVICE (e.g. "metal" or "cuda,flash-attn")
+EXISTING_SERVER_URL = ""        # Optional: e.g. "http://127.0.0.1:8080" (skip building/spawning)
+EXISTING_UNIX_SOCKET = ""       # Optional: e.g. "/tmp/spancall.sock"
+
+# --- Verification Toggles ---
+CHECK_LOGITS = True
+STRICT_GATES = True
+RUN_UNIT_TESTS = True
+RUN_RUST_FIXTURE_TESTS = True
+
+# --- Output Locations ---
+OUT_DIR = str(PROJECT_ROOT / "results" / "rust_python_parity_nb")
+Path(OUT_DIR).mkdir(parents=True, exist_ok=True)
+PARITY_DIR = str(Path(OUT_DIR) / "parity_fixtures")
+REPORT_PATH = str(Path(OUT_DIR) / "comparison_report.json")
+
+print(f"MODE={MODE} | Py={PY_DEVICE}/{PY_DTYPE} | Rust={RUST_DEVICE}/{RUST_DTYPE} | OUT_DIR={OUT_DIR}")
+"""
+    ),
+    _md("## 1. Stage 0 — Build `spancall-server` & Run Unit Tests"),
+    _code(
+        """def _infer_cargo_features(rust_device: str, explicit: str) -> str:
+    if explicit.strip():
+        return explicit.strip()
+    dev = rust_device.strip().lower()
+    if dev == "metal":
+        return "metal"
+    if dev == "cuda":
+        return "cuda,flash-attn"
+    return ""
+
+
+EFFECTIVE_CARGO_FEATURES = _infer_cargo_features(RUST_DEVICE, CARGO_FEATURES)
+SERVER_BIN = None
+
+if not EXISTING_SERVER_URL and not EXISTING_UNIX_SOCKET:
+    if not CARGO_BIN:
+        raise RuntimeError("`cargo` is required to build spancall-server; install Rust or set EXISTING_SERVER_URL.")
+    build_cmd = [CARGO_BIN, "build", "-p", "spancall-server"]
+    if CARGO_PROFILE == "release":
+        build_cmd.append("--release")
+    if EFFECTIVE_CARGO_FEATURES:
+        build_cmd.extend(["--features", EFFECTIVE_CARGO_FEATURES])
+    print("Building spancall-server:", " ".join(build_cmd))
+    subprocess.check_call(build_cmd, cwd=str(PROJECT_ROOT / "rust"))
+    target_sub = "release" if CARGO_PROFILE == "release" else "debug"
+    SERVER_BIN = str(PROJECT_ROOT / "rust" / "target" / target_sub / "spancall-server")
+    print(f"Built server binary: {SERVER_BIN}")
+else:
+    print(f"Using external server: url={EXISTING_SERVER_URL!r} unix_socket={EXISTING_UNIX_SOCKET!r}")
+
+if RUN_UNIT_TESTS:
+    print("\\nRunning Python export & remote client tests...")
+    subprocess.check_call([sys.executable, "-m", "pytest", "tests/test_candle_export_and_remote.py"], cwd=str(PROJECT_ROOT))
+"""
+    ),
+    _md("## 2. Stage 1 — Export Golden Fixtures & Run Rust Workspace Parity Tests"),
+    _code(
+        """from scripts.export_parity_fixtures import export_parity_fixtures
+
+BUNDLE_DIR = None
+if RUN_RUST_FIXTURE_TESTS:
+    if not CARGO_BIN:
+        raise RuntimeError("`cargo` not found; cannot run Rust fixture parity tests.")
+    fixture_limit = min(LIMIT if LIMIT > 0 else 50, 20 if MODE == "checkpoint" else 5)
+    summary = export_parity_fixtures(
+        out_dir=PARITY_DIR,
+        checkpoint=None if MODE == "synthetic" else CHECKPOINT_SOURCE,
+        synthetic=(MODE == "synthetic"),
+        data_path=None if MODE == "synthetic" else DATA_PATH,
+        limit=fixture_limit,
+        backbone_dtype="fp32",
+        seed=SEED,
+    )
+    BUNDLE_DIR = summary["bundle_dir"]
+    print(json.dumps({k: v for k, v in summary.items() if k != "bundle_summary"}, indent=2))
+    print(
+        f"head_param_count={summary['bundle_summary']['head_param_count']} | "
+        f"max_cands={summary['bundle_summary']['resolve_config']['max_cands']} | "
+        f"template_stamp={summary['bundle_summary']['resolve_config']['template_stamp'][:12]}..."
+    )
+
+    test_env = dict(os.environ)
+    test_env["SPANCALL_PARITY_DIR"] = PARITY_DIR
+    print("\\nRunning cargo test --workspace with SPANCALL_PARITY_DIR set...")
+    subprocess.check_call(
+        [CARGO_BIN, "test", "--workspace", "--", "--nocapture"],
+        cwd=str(PROJECT_ROOT / "rust"),
+        env=test_env,
+    )
+else:
+    print("Skipping Stage 1 golden fixture tests (RUN_RUST_FIXTURE_TESTS=False).")
+"""
+    ),
+    _md("## 3. Stage 2 — Run Live Python vs Rust Server Comparison"),
+    _code(
+        """cmp_cmd = [
+    sys.executable,
+    str(PROJECT_ROOT / "scripts" / "compare_rust_python.py"),
+    "--limit", str(LIMIT),
+    "--seed", str(SEED),
+    "--max-calls", str(MAX_CALLS),
+    "--warmup", str(WARMUP),
+    "--batch-size", str(BATCH_SIZE),
+    "--py-device", PY_DEVICE,
+    "--py-dtype", PY_DTYPE,
+    "--rust-device", RUST_DEVICE,
+    "--rust-dtype", RUST_DTYPE,
+    "--out", OUT_DIR,
+    "--report", REPORT_PATH,
+]
+
+if MODE == "synthetic":
+    cmp_cmd.append("--synthetic")
+else:
+    cmp_cmd.extend(["--checkpoint", CHECKPOINT_SOURCE])
+    if HF_TOKEN:
+        cmp_cmd.extend(["--token", HF_TOKEN])
+    if DATA_PATH:
+        cmp_cmd.extend(["--data", DATA_PATH])
+
+if EXISTING_SERVER_URL:
+    cmp_cmd.extend(["--server-url", EXISTING_SERVER_URL])
+elif EXISTING_UNIX_SOCKET:
+    cmp_cmd.extend(["--unix-socket", EXISTING_UNIX_SOCKET])
+else:
+    if SERVER_BIN:
+        cmp_cmd.extend(["--server-bin", SERVER_BIN])
+    # Reuse the Stage 1 bundle only when Rust runs fp32; otherwise let compare_rust_python export at RUST_DTYPE.
+    if BUNDLE_DIR and RUST_DTYPE == "fp32":
+        cmp_cmd.extend(["--bundle-dir", BUNDLE_DIR])
+
+cmp_cmd.append("--check-logits" if CHECK_LOGITS else "--no-check-logits")
+if STRICT_GATES:
+    cmp_cmd.append("--strict")
+
+print("Running:", " ".join(cmp_cmd))
+proc = subprocess.run(cmp_cmd, cwd=str(PROJECT_ROOT), text=True, capture_output=True)
+print(proc.stdout)
+if proc.stderr:
+    print(proc.stderr, file=sys.stderr)
+if proc.returncode != 0:
+    raise RuntimeError(f"compare_rust_python.py exited with code {proc.returncode}")
+
+if BUNDLE_DIR is None and (Path(OUT_DIR) / "bundle").is_dir():
+    BUNDLE_DIR = str(Path(OUT_DIR) / "bundle")
+"""
+    ),
+    _md("## 4. Report Summary, Eval Deltas & Latency Visualization"),
+    _code(
+        """report = json.loads(Path(REPORT_PATH).read_text(encoding="utf-8"))
+
+try:
+    import pandas as pd
+    _HAS_PD = True
+except ImportError:
+    pd = None
+    _HAS_PD = False
+
+
+def _show_rows(title: str, rows: list[dict[str, object]]) -> None:
+    print(f"\\n=== {title} ===")
+    if _HAS_PD and rows:
+        display(pd.DataFrame(rows))
+    else:
+        for row in rows:
+            print(" ", row)
+
+
+s1 = report.get("stage1")
+if s1 is not None:
+    _show_rows("Stage 1 Neural Logit Parity", [
+        {
+            "head": "H1 (step1)",
+            "checked": s1["step1_checked"],
+            "max_abs_diff": s1["step1_max_abs_diff"],
+            "worst_sample": s1["step1_worst_sample"],
+            "gate": report["logit_tolerance"],
+        },
+        {
+            "head": "H3 (step2)",
+            "checked": s1["step2_checked"],
+            "max_abs_diff": s1["step2_max_abs_diff"],
+            "worst_sample": s1["step2_worst_sample"],
+            "gate": report["logit_tolerance"],
+        },
+    ])
+
+s2 = report["stage2"]
+n_total = report["n_samples"]
+_show_rows("Stage 2 End-to-End Agreement", [
+    {
+        "field": k,
+        "exact_matches": f"{s2['exact_counts'][k]}/{n_total}",
+        "agreement_pct": round(s2["agreement"][k] * 100.0, 3),
+    }
+    for k in ("hit", "status", "tool_name", "payload")
+])
+print(
+    f"Max score diffs: joint_margin={s2['joint_margin_max_abs_diff']:.6g} | "
+    f"confidence={s2['confidence_max_abs_diff']:.6g}"
+)
+
+ev = report.get("eval")
+if ev is not None:
+    _show_rows("ToolCallEvaluator Metrics (Python vs Rust)", [
+        {
+            "metric": k,
+            "python": round(ev["python"][k] * 100.0, 3),
+            "rust": round(ev["rust"][k] * 100.0, 3),
+            "delta_pp": round(ev["delta_pp"][k], 4),
+        }
+        for k in ev["python"]
+    ])
+
+mismatches = s2["mismatches"]
+if mismatches:
+    _show_rows(f"Stage 2 Mismatches ({len(mismatches)} total)", [
+        {
+            "sample_id": m["sample_id"],
+            "diff_fields": ",".join(m["diff_fields"]),
+            "py_status": m["python"]["status"],
+            "py_tool": m["python"]["tool_name"],
+            "py_margin": round(m["python"]["joint_margin"], 4),
+            "rust_status": m["rust"]["status"],
+            "rust_tool": m["rust"]["tool_name"],
+            "rust_margin": round(m["rust"]["joint_margin"], 4),
+        }
+        for m in mismatches[:25]
+    ])
+else:
+    print("\\nZero Stage 2 mismatches.")
+"""
+    ),
+    _code(
+        """try:
+    import matplotlib.pyplot as plt
+    _HAS_MPL = True
+except ImportError:
+    plt = None
+    _HAS_MPL = False
+
+lat = report["latency"]
+if _HAS_MPL:
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+
+    # Left: overall latency percentiles
+    metrics = ["mean_ms", "p50_ms", "p95_ms"]
+    py_vals = [lat["python"][m] for m in metrics]
+    ru_vals = [lat["rust"][m] for m in metrics]
+    x = list(range(len(metrics)))
+    w = 0.35
+    axes[0].bar([i - w / 2 for i in x], py_vals, width=w, label="Python (PyTorch)")
+    axes[0].bar([i + w / 2 for i in x], ru_vals, width=w, label="Rust (Candle)")
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(["mean", "p50", "p95"])
+    axes[0].set_ylabel("Latency (ms)")
+    axes[0].set_title(f"End-to-End Latency (speedup={lat['speedup_x']:.2f}x)")
+    axes[0].legend()
+    axes[0].grid(axis="y", alpha=0.3)
+
+    # Right: per-stage mean breakdown
+    stages = ["pre_ms", "mask_ms", "enc_ms", "heads_ms", "decode_ms", "post_ms"]
+    py_st = [lat["python_stages_ms"][s] for s in stages]
+    ru_st = [lat["rust_stages_ms"][s] for s in stages]
+    xs = list(range(len(stages)))
+    axes[1].bar([i - w / 2 for i in xs], py_st, width=w, label="Python")
+    axes[1].bar([i + w / 2 for i in xs], ru_st, width=w, label="Rust")
+    axes[1].set_xticks(xs)
+    axes[1].set_xticklabels([s.replace("_ms", "") for s in stages])
+    axes[1].set_ylabel("Mean stage time (ms)")
+    axes[1].set_title("Per-Stage Latency Breakdown")
+    axes[1].legend()
+    axes[1].grid(axis="y", alpha=0.3)
+
+    plt.tight_layout()
+    plt.show()
+else:
+    print("matplotlib not installed; skipping charts. Latency summary:", json.dumps(lat, indent=2))
+"""
+    ),
+    _md("## 5. Interactive Single-Utterance Side-by-Side Playground"),
+    _code(
+        """from scripts.compare_rust_python import _find_free_port, _spawn_server, _stop_server
+from scripts.export_parity_fixtures import _build_synthetic_resolver
+from spancall.data.schema import ToolDefinition
+from spancall.infer.remote import RemoteResolver
+
+DEMO_UTTERANCE = "Book a flight from Hanoi to Da Nang tomorrow for 2 passengers"
+DEMO_NOW = "2026-10-23"
+DEMO_RECENT_CONTEXT = [{"key": "user_tier", "value": "gold", "source": "recent"}]
+DEMO_TOOLS = [
+    {
+        "name": "search_flights",
+        "description": "Search available flights",
+        "risk_tier": "read_only",
+        "parameters": [
+            {"name": "origin", "description": "Origin city", "param_type": "string", "required": True},
+            {"name": "destination", "description": "Destination city", "param_type": "string", "required": True},
+            {"name": "date", "description": "Departure date", "param_type": "date", "required": True},
+            {"name": "passengers", "description": "Seat count", "param_type": "integer", "required": False},
+        ],
+    },
+    {
+        "name": "get_weather",
+        "description": "Get forecast for a city",
+        "risk_tier": "read_only",
+        "parameters": [
+            {"name": "city", "description": "City name", "param_type": "string", "required": True},
+        ],
+    },
+]
+
+if MODE == "synthetic":
+    demo_py_resolver, _ = _build_synthetic_resolver(seed=SEED)
+else:
+    from spancall.hub import load_resolver
+    demo_py_resolver = load_resolver(
+        CHECKPOINT_SOURCE,
+        device=None if PY_DEVICE == "auto" else PY_DEVICE,
+        token=HF_TOKEN,
+        torch_dtype=PY_DTYPE,
+    )
+
+demo_tools_obj = [ToolDefinition.from_dict(t) for t in DEMO_TOOLS]
+py_out = demo_py_resolver.try_resolve_candidates(
+    demo_tools_obj,
+    DEMO_UTTERANCE,
+    recent_context=DEMO_RECENT_CONTEXT,
+    now=DEMO_NOW,
+)
+
+demo_proc = None
+try:
+    if EXISTING_SERVER_URL or EXISTING_UNIX_SOCKET:
+        demo_url = EXISTING_SERVER_URL or None
+        demo_sock = EXISTING_UNIX_SOCKET or None
+    else:
+        if not SERVER_BIN or not BUNDLE_DIR:
+            raise RuntimeError("Run Sections 1–3 first so SERVER_BIN and BUNDLE_DIR are populated.")
+        demo_port = _find_free_port()
+        demo_proc, demo_url = _spawn_server(
+            Path(SERVER_BIN),
+            Path(BUNDLE_DIR),
+            device=RUST_DEVICE,
+            dtype=RUST_DTYPE,
+            port=demo_port,
+        )
+        demo_sock = None
+
+    demo_rust_resolver = RemoteResolver(
+        base_url=demo_url,
+        unix_socket=demo_sock,
+        min_joint_margin=getattr(demo_py_resolver, "min_joint_margin", None),
+        collapse_guard=bool(getattr(demo_py_resolver, "collapse_guard", True)),
+        prevent_param_collapse=bool(getattr(demo_py_resolver, "prevent_param_collapse", True)),
+    )
+    rust_out = demo_rust_resolver.try_resolve_candidates(
+        demo_tools_obj,
+        DEMO_UTTERANCE,
+        recent_context=DEMO_RECENT_CONTEXT,
+        now=DEMO_NOW,
+    )
+finally:
+    _stop_server(demo_proc)
+
+print("Python:", json.dumps({
+    "hit": py_out.hit,
+    "status": py_out.status,
+    "tool_name": py_out.tool_name,
+    "payload": py_out.payload,
+    "joint_margin": round(py_out.joint_margin, 6),
+    "latency_ms": round(py_out.latency_ms, 3),
+}, default=str, ensure_ascii=False))
+print("Rust  :", json.dumps({
+    "hit": rust_out.hit,
+    "status": rust_out.status,
+    "tool_name": rust_out.tool_name,
+    "payload": rust_out.payload,
+    "joint_margin": round(rust_out.joint_margin, 6),
+    "latency_ms": round(rust_out.latency_ms, 3),
+}, default=str, ensure_ascii=False))
+"""
+    ),
+]
+
+
+def build_notebook(out_path: Path) -> None:
+    from scripts._notebook_guard import guard_code_cells
+
+    guard_code_cells(CELLS)
+    nb = {
+        "cells": CELLS,
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3",
+            },
+            "language_info": {
+                "name": "python",
+                "version": "3.11",
+            },
+            "colab": {
+                "gpuType": "A100",
+                "toc_visible": True,
+                "provenance": [],
+            },
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Wrote {out_path} ({len(CELLS)} cells)")
+
+
+if __name__ == "__main__":
+    build_notebook(Path("notebooks/spancall_rust_python_parity.ipynb"))

@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Push locally prepared SpanCall v4 splits to Hugging Face as a native Parquet config.
+"""Push locally prepared SpanCall v4 splits to Hugging Face as a transparent Parquet config.
 
 Streams each ``{src}_{split}.jsonl`` from ``--data-dir`` (default: ``data/processed_v4``)
-into Zstd-compressed Parquet files (low peak RAM even for multi-GB splits), loads them
-as a memory-mapped Arrow ``DatasetDict``, and pushes under ``--config-name v4`` of
-``--repo-id convoicon/spancall`` so training notebooks can pull natively via::
+into Zstd-compressed Parquet files with explicit, Dataset Viewer–friendly columns
+(``sample_id``, ``source_dataset``, ``split``, ``stratum``, ``n_calls``, ``n_tools``,
+``tool_names``, ``gt_tool_names``, ``utterance``, ``current_time_iso``,
+``recent_context``, ``tools_json``, ``ground_truth_calls_json``, ``target_spans_json``,
+``metadata_json``), loads them as a memory-mapped Arrow ``DatasetDict``, and pushes
+under ``--config-name v4`` of ``--repo-id convoicon/spancall`` so training notebooks can
+pull natively via::
 
     from datasets import load_dataset
-    ds = load_dataset("convoicon/spancall", "v4", split="hermes_agent_traces_train")
+    from spancall.data.schema import UnifiedSample
+
+    ds = load_dataset("convoicon/spancall", "v4", split="hermes_train")
+    sample = UnifiedSample.from_hf_row(ds[0])
 
 Usage::
 
     python scripts/push_v4_dataset_hf.py \
-        --data-dir data/processed_v4 \
+        --data-dir data/processed_v3_3 \
         --repo-id convoicon/spancall \
         --config-name v4
 """
@@ -32,7 +39,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 
-DEFAULT_SOURCES = ("hermes_agent_traces", "hermes", "xlam")
+DEFAULT_SOURCES = ("hermes", "xlam")
 DEFAULT_SPLITS = (
     "train",
     "dev",
@@ -67,23 +74,48 @@ def _stream_jsonl_to_parquet(src_path: Path, dst_path: Path, batch_size: int = 5
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    recent_row_type = pa.struct(
+        [
+            ("key", pa.string()),
+            ("value", pa.large_string()),
+            ("source", pa.string()),
+        ]
+    )
     schema = pa.schema(
         [
             ("sample_id", pa.string()),
             ("source_dataset", pa.string()),
-            ("stratum", pa.string()),
             ("split", pa.string()),
+            ("stratum", pa.string()),
             ("n_calls", pa.int32()),
-            ("payload_json", pa.large_string()),
+            ("n_tools", pa.int32()),
+            ("tool_names", pa.list_(pa.string())),
+            ("gt_tool_names", pa.list_(pa.string())),
+            ("utterance", pa.large_string()),
+            ("current_time_iso", pa.string()),
+            ("recent_context", pa.list_(recent_row_type)),
+            ("tools_json", pa.large_string()),
+            ("ground_truth_calls_json", pa.large_string()),
+            ("target_spans_json", pa.large_string()),
+            ("metadata_json", pa.large_string()),
         ]
     )
 
     sample_ids: List[str] = []
     source_datasets: List[str] = []
-    strata: List[str] = []
     splits: List[str] = []
+    strata: List[str] = []
     n_calls_list: List[int] = []
-    payloads: List[str] = []
+    n_tools_list: List[int] = []
+    tool_names_list: List[List[str]] = []
+    gt_tool_names_list: List[List[str]] = []
+    utterances: List[str] = []
+    current_times: List[Optional[str]] = []
+    recent_contexts: List[List[Dict[str, str]]] = []
+    tools_jsons: List[str] = []
+    gt_calls_jsons: List[str] = []
+    target_spans_jsons: List[str] = []
+    metadata_jsons: List[str] = []
     total = 0
 
     writer: Optional[pq.ParquetWriter] = None
@@ -98,20 +130,38 @@ def _stream_jsonl_to_parquet(src_path: Path, dst_path: Path, batch_size: int = 5
             [
                 pa.array(sample_ids, type=pa.string()),
                 pa.array(source_datasets, type=pa.string()),
-                pa.array(strata, type=pa.string()),
                 pa.array(splits, type=pa.string()),
+                pa.array(strata, type=pa.string()),
                 pa.array(n_calls_list, type=pa.int32()),
-                pa.array(payloads, type=pa.large_string()),
+                pa.array(n_tools_list, type=pa.int32()),
+                pa.array(tool_names_list, type=pa.list_(pa.string())),
+                pa.array(gt_tool_names_list, type=pa.list_(pa.string())),
+                pa.array(utterances, type=pa.large_string()),
+                pa.array(current_times, type=pa.string()),
+                pa.array(recent_contexts, type=pa.list_(recent_row_type)),
+                pa.array(tools_jsons, type=pa.large_string()),
+                pa.array(gt_calls_jsons, type=pa.large_string()),
+                pa.array(target_spans_jsons, type=pa.large_string()),
+                pa.array(metadata_jsons, type=pa.large_string()),
             ],
             schema=schema,
         )
         writer.write_batch(batch)
         sample_ids.clear()
         source_datasets.clear()
-        strata.clear()
         splits.clear()
+        strata.clear()
         n_calls_list.clear()
-        payloads.clear()
+        n_tools_list.clear()
+        tool_names_list.clear()
+        gt_tool_names_list.clear()
+        utterances.clear()
+        current_times.clear()
+        recent_contexts.clear()
+        tools_jsons.clear()
+        gt_calls_jsons.clear()
+        target_spans_jsons.clear()
+        metadata_jsons.clear()
 
     with src_path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -119,13 +169,34 @@ def _stream_jsonl_to_parquet(src_path: Path, dst_path: Path, batch_size: int = 5
             if not raw:
                 continue
             obj: Dict[str, Any] = json.loads(raw)
+            tools = obj.get("tools") or []
+            calls = obj.get("ground_truth_calls") or []
+            rc_raw = obj.get("recent_context") or []
+            rc_rows = [
+                {
+                    "key": str(r.get("key") or ""),
+                    "value": str(r.get("value") if r.get("value") is not None else ""),
+                    "source": str(r.get("source") or "recent"),
+                }
+                for r in rc_raw
+                if isinstance(r, dict)
+            ]
+            cur_time = obj.get("current_time_iso")
             sample_ids.append(str(obj.get("sample_id") or ""))
             source_datasets.append(str(obj.get("source_dataset") or ""))
-            strata.append(str(obj.get("stratum") or ""))
             splits.append(str(obj.get("split") or ""))
-            calls = obj.get("ground_truth_calls") or []
+            strata.append(str(obj.get("stratum") or ""))
             n_calls_list.append(int(len(calls)))
-            payloads.append(raw)
+            n_tools_list.append(int(len(tools)))
+            tool_names_list.append([str(t.get("name") or "") for t in tools if isinstance(t, dict)])
+            gt_tool_names_list.append([str(c.get("tool_name") or "") for c in calls if isinstance(c, dict)])
+            utterances.append(str(obj.get("utterance") or ""))
+            current_times.append(str(cur_time) if cur_time is not None else None)
+            recent_contexts.append(rc_rows)
+            tools_jsons.append(json.dumps(tools, ensure_ascii=False))
+            gt_calls_jsons.append(json.dumps(calls, ensure_ascii=False))
+            target_spans_jsons.append(json.dumps(obj.get("target_spans") or {}, ensure_ascii=False))
+            metadata_jsons.append(json.dumps(obj.get("metadata") or {}, ensure_ascii=False))
             total += 1
             if len(sample_ids) >= batch_size:
                 _flush()
