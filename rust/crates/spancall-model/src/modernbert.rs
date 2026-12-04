@@ -3,8 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use candle_core::{DType, Device, Module, Result, Tensor, D};
 use candle_nn::{
-    embedding, layer_norm_no_bias, linear_no_bias, ops::softmax, Embedding, LayerNorm, Linear,
-    VarBuilder,
+    embedding, linear_no_bias, ops::softmax, Embedding, LayerNorm, Linear, VarBuilder,
 };
 use serde::Deserialize;
 
@@ -199,6 +198,25 @@ impl ModernBertAttention {
     }
 }
 
+/// Computes bias-free LayerNorm in F32 (matching PyTorch CUDA `F.layer_norm`
+/// internal accumulation) and casts back to the activation dtype.
+struct F32LayerNorm(LayerNorm);
+
+impl F32LayerNorm {
+    fn load(size: usize, eps: f64, vb: VarBuilder) -> Result<Self> {
+        let weight = vb.get(size, "weight")?.to_dtype(DType::F32)?;
+        Ok(Self(LayerNorm::new_no_bias(weight, eps)))
+    }
+}
+
+impl Module for F32LayerNorm {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let orig_dtype = xs.dtype();
+        let xs_f32 = xs.to_dtype(DType::F32)?;
+        self.0.forward(&xs_f32)?.to_dtype(orig_dtype)
+    }
+}
+
 struct ModernBertMLP {
     wi: Linear,
     wo: Linear,
@@ -220,7 +238,9 @@ impl Module for ModernBertMLP {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let xs = xs.contiguous()?.apply(&self.wi)?;
         let xs = xs.chunk(2, D::Minus1)?;
-        let act = (&xs[0].gelu_erf()? * &xs[1])?.contiguous()?;
+        let dt = xs[0].dtype();
+        let gelu = xs[0].to_dtype(DType::F32)?.gelu_erf()?.to_dtype(dt)?;
+        let act = (gelu * &xs[1])?.contiguous()?;
         act.apply(&self.wo)
     }
 }
@@ -228,8 +248,8 @@ impl Module for ModernBertMLP {
 struct ModernBertLayer {
     attn: ModernBertAttention,
     mlp: ModernBertMLP,
-    attn_norm: Option<LayerNorm>,
-    mlp_norm: LayerNorm,
+    attn_norm: Option<F32LayerNorm>,
+    mlp_norm: F32LayerNorm,
     uses_local_attention: bool,
 }
 
@@ -243,7 +263,7 @@ impl ModernBertLayer {
         let attn = ModernBertAttention::load(vb.pp("attn"), config, rotary_emb)?;
         let mlp = ModernBertMLP::load(vb.pp("mlp"), config)?;
         let attn_norm = if vb.contains_tensor("attn_norm.weight") {
-            Some(layer_norm_no_bias(
+            Some(F32LayerNorm::load(
                 config.hidden_size,
                 config.layer_norm_eps,
                 vb.pp("attn_norm"),
@@ -251,7 +271,7 @@ impl ModernBertLayer {
         } else {
             None
         };
-        let mlp_norm = layer_norm_no_bias(
+        let mlp_norm = F32LayerNorm::load(
             config.hidden_size,
             config.layer_norm_eps,
             vb.pp("mlp_norm"),
@@ -319,9 +339,9 @@ const MAX_LOCAL_MASK_CACHE_ENTRIES: usize = 16;
 
 pub struct ModernBertEncoder {
     word_embeddings: Embedding,
-    norm: LayerNorm,
+    norm: F32LayerNorm,
     layers: Vec<ModernBertLayer>,
-    final_norm: LayerNorm,
+    final_norm: F32LayerNorm,
     local_attention_size: usize,
     hidden_size: usize,
     max_position_embeddings: usize,
@@ -345,7 +365,7 @@ impl ModernBertEncoder {
             config.hidden_size,
             root.pp("embeddings.tok_embeddings"),
         )?;
-        let norm = layer_norm_no_bias(
+        let norm = F32LayerNorm::load(
             config.hidden_size,
             config.layer_norm_eps,
             root.pp("embeddings.norm"),
@@ -377,7 +397,7 @@ impl ModernBertEncoder {
             )?);
         }
 
-        let final_norm = layer_norm_no_bias(
+        let final_norm = F32LayerNorm::load(
             config.hidden_size,
             config.layer_norm_eps,
             root.pp("final_norm"),

@@ -81,6 +81,10 @@ impl ParameterSchema {
         self.enum_vals.as_ref().map(|vs| {
             vs.iter()
                 .map(|v| match v {
+                    Value::Null => "None".to_string(),
+                    Value::Bool(true) => "True".to_string(),
+                    Value::Bool(false) => "False".to_string(),
+                    Value::Number(n) => n.to_string(),
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 })

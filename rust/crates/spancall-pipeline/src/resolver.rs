@@ -221,40 +221,23 @@ impl RustResolver {
             .map(|(k, v)| (k.clone(), json!(v)))
             .collect();
 
-        // Short-circuit 3 (§6.4): 0-parameter tool needs no Step 2.
+        // Short-circuit 3 (§6.4): 0-parameter tool needs no Step 2,
+        // routed through finalize_empty_cands to preserve `min_joint_margin`.
         if winner.parameters.is_empty() {
-            let mut res = LeanResolveResult {
-                hit: true,
-                status: "hit".to_string(),
-                tool_name: Some(winner.name.clone()),
-                payload: Some(HashMap::new()),
-                payload_partial: HashMap::new(),
-                missing_required: Vec::new(),
-                missing_optional: Vec::new(),
-                joint_margin: 1.0,
-                accept_score: 1.0,
-                confidence: 1.0,
-                latency_ms: pre_ms + step1.enc_ms + step1.heads_ms,
-                calls: vec![LeanCallResult {
-                    call_index: 0,
-                    tool_name: Some(winner.name.clone()),
-                    payload: HashMap::new(),
-                    status: "hit".to_string(),
-                    hit: true,
-                    confidence: 1.0,
-                    joint_margin: 1.0,
-                    tool_prob: winner_p,
-                    missing_required: Vec::new(),
-                }],
-                parameters: HashMap::new(),
-                abstain_reason: None,
-                error_reason: None,
-                features: HashMap::new(),
-            };
-            res.features.extend(ctx_feats);
+            let mut res = self.finalize_empty_cands(
+                winner,
+                &[],
+                ctx_feats,
+                pre_ms,
+                0.0,
+                opts,
+            );
+            res.latency_ms = pre_ms + step1.enc_ms + step1.heads_ms;
+            if let Some(call) = res.calls.first_mut() {
+                call.tool_prob = winner_p;
+            }
             res.features.insert("resolve_mode".into(), json!("two_step"));
             res.features.insert("tool_scores".into(), Value::Object(tool_scores_map));
-            res.features.insert("pre_ms".into(), json!(pre_ms));
             res.features.insert("enc_ms".into(), json!(step1.enc_ms));
             res.features.insert("heads_ms".into(), json!(step1.heads_ms));
             res.features.insert("winner_prob".into(), json!(winner_p));
