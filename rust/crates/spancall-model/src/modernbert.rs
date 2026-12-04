@@ -112,15 +112,15 @@ struct RotaryEmbedding {
 }
 
 impl RotaryEmbedding {
-    fn new(dtype: DType, config: &ModernBertConfig, rope_theta: f64, dev: &Device) -> Result<Self> {
+    fn new(config: &ModernBertConfig, rope_theta: f64, dev: &Device) -> Result<Self> {
         let dim = config.hidden_size / config.num_attention_heads;
         let inv_freq: Vec<f32> = (0..dim)
             .step_by(2)
             .map(|i| 1.0_f32 / rope_theta.powf(i as f64 / dim as f64) as f32)
             .collect();
         let inv_freq_len = inv_freq.len();
-        // Compute positions, freqs, sin, and cos in F32 before casting to `dtype`:
-        // BF16 has only 7 mantissa bits and quantizes integer positions > 256.
+        // Keep sin/cos in F32 and cast q/k to F32 around rope (matching HF `apply_rotary_pos_emb`)
+        // because BF16's 7 mantissa bits quantize positions and distort rotary products.
         let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?;
         let max_seq_len = config.max_position_embeddings;
         let t = Tensor::arange(0u32, max_seq_len as u32, dev)?
@@ -128,16 +128,19 @@ impl RotaryEmbedding {
             .reshape((max_seq_len, 1))?;
         let freqs = t.matmul(&inv_freq)?;
         Ok(Self {
-            sin: freqs.sin()?.to_dtype(dtype)?,
-            cos: freqs.cos()?.to_dtype(dtype)?,
+            sin: freqs.sin()?,
+            cos: freqs.cos()?,
         })
     }
 
     fn apply_rotary_emb_qkv(&self, q: &Tensor, k: &Tensor, seq_len: usize) -> Result<(Tensor, Tensor)> {
+        let orig_dtype = q.dtype();
         let cos = self.cos.narrow(0, 0, seq_len)?.contiguous()?;
         let sin = self.sin.narrow(0, 0, seq_len)?.contiguous()?;
-        let q_embed = candle_nn::rotary_emb::rope(&q.contiguous()?, &cos, &sin)?;
-        let k_embed = candle_nn::rotary_emb::rope(&k.contiguous()?, &cos, &sin)?;
+        let q_f32 = q.to_dtype(DType::F32)?.contiguous()?;
+        let k_f32 = k.to_dtype(DType::F32)?.contiguous()?;
+        let q_embed = candle_nn::rotary_emb::rope(&q_f32, &cos, &sin)?.to_dtype(orig_dtype)?;
+        let k_embed = candle_nn::rotary_emb::rope(&k_f32, &cos, &sin)?.to_dtype(orig_dtype)?;
         Ok((q_embed, k_embed))
     }
 }
@@ -188,8 +191,8 @@ impl ModernBertAttention {
         let scale = (self.attention_head_size as f64).powf(-0.5);
         let q = (q * scale)?;
         let att = q.matmul(&k.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
-        let att = att.broadcast_add(attention_mask)?;
-        let att = softmax(&att.to_dtype(DType::F32)?, D::Minus1)?.to_dtype(hidden_states.dtype())?;
+        let att = att.to_dtype(DType::F32)?.broadcast_add(attention_mask)?;
+        let att = softmax(&att, D::Minus1)?.to_dtype(hidden_states.dtype())?;
         let xs = att.matmul(&v)?;
         let xs = xs.transpose(1, 2)?.contiguous()?.reshape((b, seq_len, d))?;
         xs.apply(&self.proj)
@@ -284,22 +287,21 @@ impl ModernBertLayer {
     }
 }
 
-fn prepare_4d_attention_mask(mask: &Tensor, dtype: DType) -> Result<Tensor> {
+fn prepare_4d_attention_mask(mask: &Tensor) -> Result<Tensor> {
     let bsz = mask.dim(0)?;
     let src_len = mask.dim(1)?;
     let expanded = mask
         .unsqueeze(1)?
         .unsqueeze(2)?
         .expand((bsz, 1, src_len, src_len))?
-        .to_dtype(dtype)?;
+        .to_dtype(DType::F32)?;
     let inverted = (1.0 - expanded)?;
-    (inverted * (-1e4_f64))?.to_dtype(dtype)
+    inverted * (-1e4_f64)
 }
 
 fn get_local_attention_mask(
     seq_len: usize,
     max_distance: usize,
-    dtype: DType,
     device: &Device,
 ) -> Result<Tensor> {
     let mut mask = vec![0.0_f32; seq_len * seq_len];
@@ -310,7 +312,7 @@ fn get_local_attention_mask(
             }
         }
     }
-    Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)
+    Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)
 }
 
 const MAX_LOCAL_MASK_CACHE_ENTRIES: usize = 16;
@@ -350,13 +352,11 @@ impl ModernBertEncoder {
         )?;
 
         let global_rotary_emb = Arc::new(RotaryEmbedding::new(
-            root.dtype(),
             &config,
             config.global_rope_theta,
             root.device(),
         )?);
         let local_rotary_emb = Arc::new(RotaryEmbedding::new(
-            root.dtype(),
             &config,
             config.local_rope_theta,
             root.device(),
@@ -397,7 +397,7 @@ impl ModernBertEncoder {
         })
     }
 
-    fn local_attention_mask(&self, seq_len: usize, dtype: DType) -> Result<Tensor> {
+    fn local_attention_mask(&self, seq_len: usize) -> Result<Tensor> {
         if let Ok(cache) = self.local_mask_cache.lock() {
             if let Some(t) = cache.0.get(&seq_len) {
                 return Ok(t.clone());
@@ -406,7 +406,6 @@ impl ModernBertEncoder {
         let mask = get_local_attention_mask(
             seq_len,
             self.local_attention_size / 2,
-            dtype,
             &self.device,
         )?;
         if let Ok(mut cache) = self.local_mask_cache.lock() {
@@ -441,9 +440,8 @@ impl SpanCallEncoder for ModernBertEncoder {
         let mut xs = input_ids
             .apply(&self.word_embeddings)?
             .apply(&self.norm)?;
-        let dt = xs.dtype();
-        let global_attention_mask = prepare_4d_attention_mask(attention_mask, dt)?;
-        let local_attention_mask = self.local_attention_mask(seq_len, dt)?;
+        let global_attention_mask = prepare_4d_attention_mask(attention_mask)?;
+        let local_attention_mask = self.local_attention_mask(seq_len)?;
         for layer in &self.layers {
             xs = layer.forward(&xs, &global_attention_mask, &local_attention_mask)?;
         }

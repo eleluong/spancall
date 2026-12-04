@@ -156,20 +156,23 @@ pub struct SpanTemplateOutput {
     pub norm: SanitizeResult,
 }
 
+fn enum_value_to_str(v: &Value) -> String {
+    match v {
+        Value::Null => "None".to_string(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 fn validate_enums(tools: &[ToolDefinition]) -> Result<(), SanitizeError> {
     for t in tools {
         for p in &t.parameters {
             if let Some(ref evs) = p.enum_vals {
                 for v in evs {
-                    let s = match v {
-                        Value::String(st) => st.clone(),
-                        _ => {
-                            return Err(SanitizeError::new(format!(
-                                "enum value for {}.{} must be a non-empty string",
-                                t.name, p.name
-                            )))
-                        }
-                    };
+                    let s = enum_value_to_str(v);
                     if s.trim().is_empty() || s != s.trim() || s.contains('|') {
                         return Err(SanitizeError::new(format!(
                             "invalid enum value '{}' in {}.{}",
@@ -203,9 +206,7 @@ pub fn build_input_multi(
         for p in &t.parameters {
             if let Some(ref evs) = p.enum_vals {
                 for v in evs {
-                    if let Value::String(s) = v {
-                        enum_set.insert(s.clone());
-                    }
+                    enum_set.insert(enum_value_to_str(v));
                 }
             }
         }
@@ -609,4 +610,39 @@ pub fn parse_rendered(text: &str) -> Vec<Entry> {
     }
 
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{ParameterSchemaWire, ToolDefinition};
+    use serde_json::json;
+
+    #[test]
+    fn test_non_string_enum_values_match_python_str() {
+        let tools = vec![ToolDefinition {
+            name: "download_file".into(),
+            description: "Download a file".into(),
+            parameters: vec![ParameterSchemaWire {
+                name: "url".into(),
+                description: "The URL".into(),
+                param_type: "string".into(),
+                required: true,
+                enum_vals: Some(vec![Value::Null, json!(1), json!(true), json!(false)]),
+                default: None,
+                items_type: None,
+                entity_class: None,
+            }],
+            risk_tier: "read_only".into(),
+            object_paths: None,
+        }];
+        let out = build_input_multi(
+            &tools,
+            "download example.com",
+            &[],
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+        )
+        .expect("non-string enum values should stringify cleanly");
+        assert!(out.text.contains("<|ctx_enum|> 1 | False | None | True"));
+    }
 }

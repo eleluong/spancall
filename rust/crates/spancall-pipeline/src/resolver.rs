@@ -604,38 +604,11 @@ impl RustResolver {
         }
         let mask_ms = elapsed_ms(t_mask);
 
-        // Zero-param tool shortcut
+        // Zero-param tool shortcut: shares empty-candidate gating so `min_joint_margin` matches Python.
         if params.is_empty() {
-            let mut r = LeanResolveResult {
-                hit: true,
-                status: "hit".to_string(),
-                tool_name: Some(schema.name.clone()),
-                payload: Some(HashMap::new()),
-                payload_partial: HashMap::new(),
-                missing_required: Vec::new(),
-                missing_optional: Vec::new(),
-                joint_margin: 1.0,
-                accept_score: 1.0,
-                confidence: 1.0,
-                latency_ms: pre_ms + mask_ms,
-                calls: Vec::new(),
-                parameters: HashMap::new(),
-                abstain_reason: None,
-                error_reason: None,
-                features: ctx_feats,
-            };
-            r.calls.push(LeanCallResult {
-                call_index: 0,
-                tool_name: Some(schema.name.clone()),
-                payload: HashMap::new(),
-                status: "hit".to_string(),
-                hit: true,
-                confidence: 1.0,
-                joint_margin: 1.0,
-                tool_prob: 1.0,
-                missing_required: Vec::new(),
-            });
-            return PrepOutcome::Done(r);
+            return PrepOutcome::Done(self.finalize_empty_cands(
+                schema, &params, ctx_feats, pre_ms, mask_ms, opts,
+            ));
         }
 
         let anchors: Vec<(String, i64)> = per_tok
@@ -671,7 +644,7 @@ impl RustResolver {
 
         if max_c == 0 {
             return PrepOutcome::Done(self.finalize_empty_cands(
-                schema, &params, ctx_feats, pre_ms, mask_ms,
+                schema, &params, ctx_feats, pre_ms, mask_ms, opts,
             ));
         }
 
@@ -1102,8 +1075,10 @@ impl RustResolver {
         mut ctx_feats: HashMap<String, Value>,
         pre_ms: f64,
         mask_ms: f64,
+        opts: &ResolveOptions,
     ) -> LeanResolveResult {
         let mut payload = HashMap::new();
+        let mut payload_partial = HashMap::new();
         let mut missing_required = Vec::new();
         let mut missing_optional = Vec::new();
         for p in params {
@@ -1111,41 +1086,81 @@ impl RustResolver {
                 missing_required.push(p.name.clone());
             } else if let Some(ref def) = p.default {
                 payload.insert(p.name.clone(), def.clone());
+                payload_partial.insert(p.name.clone(), def.clone());
             } else {
                 missing_optional.push(p.name.clone());
             }
         }
-        let (valid, reason) = self.validator.validate(&payload, schema);
-        let is_hit = valid && missing_required.is_empty();
-        let status = if is_hit { "hit" } else { "abstain" }.to_string();
+        let (valid, validation_reason) = self.validator.validate(&payload, schema);
+        if valid {
+            payload = self.validator.apply_defaults(&payload, schema);
+        }
+        if let Some(obj_paths) = schema.derived_object_paths() {
+            payload = unflatten_args(&payload, Some(&obj_paths));
+            payload_partial = unflatten_args(&payload_partial, Some(&obj_paths));
+        }
+
+        let delta = 0.0_f64;
+        let mut is_hit = valid && missing_required.is_empty();
+        let eff_margin = opts.min_joint_margin.or(self.engine.resolve_config.min_joint_margin);
+        let mut margin_gated = false;
+        if let Some(mjm) = eff_margin {
+            if mjm > 0.0 && is_hit && delta < mjm {
+                margin_gated = true;
+                is_hit = false;
+            }
+        }
+        let status = if is_hit {
+            "hit".to_string()
+        } else if !payload_partial.is_empty() {
+            "partial".to_string()
+        } else {
+            "abstain".to_string()
+        };
+        let fail_reason = if !valid {
+            Some(format!(
+                "schema_invalid: {}",
+                validation_reason.unwrap_or_default()
+            ))
+        } else if margin_gated {
+            Some(format!(
+                "low_joint_margin:{delta:.4}<{:.4}",
+                eff_margin.unwrap_or(0.0)
+            ))
+        } else {
+            None
+        };
+        let overall_conf = if is_hit { 1.0 } else { 0.0 };
         ctx_feats.insert("pre_ms".into(), json!(pre_ms));
         ctx_feats.insert("mask_ms".into(), json!(mask_ms));
+        ctx_feats.insert("margin_gated".into(), json!(margin_gated));
+        let final_payload = if valid { Some(payload.clone()) } else { None };
         LeanResolveResult {
             hit: is_hit,
             status: status.clone(),
             tool_name: Some(schema.name.clone()),
-            payload: if valid { Some(payload.clone()) } else { None },
-            payload_partial: payload.clone(),
+            payload: final_payload.clone(),
+            payload_partial,
             missing_required: missing_required.clone(),
             missing_optional,
-            joint_margin: 0.0,
-            accept_score: if is_hit { 1.0 } else { 0.0 },
-            confidence: if is_hit { 1.0 } else { 0.0 },
+            joint_margin: delta,
+            accept_score: overall_conf,
+            confidence: overall_conf,
             latency_ms: pre_ms + mask_ms,
             calls: vec![LeanCallResult {
                 call_index: 0,
                 tool_name: Some(schema.name.clone()),
-                payload,
+                payload: final_payload.unwrap_or_default(),
                 status,
                 hit: is_hit,
-                confidence: if is_hit { 1.0 } else { 0.0 },
-                joint_margin: 0.0,
+                confidence: overall_conf,
+                joint_margin: delta,
                 tool_prob: 1.0,
                 missing_required,
             }],
             parameters: HashMap::new(),
-            abstain_reason: reason.clone(),
-            error_reason: reason,
+            abstain_reason: fail_reason.clone(),
+            error_reason: fail_reason,
             features: ctx_feats,
         }
     }
