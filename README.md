@@ -157,7 +157,7 @@ Bring your own pieces if you prefer: `load_resolver(path_or_repo)` returns a rea
    - Trains `answerdotai/ModernBERT-large` on the 1:1 balanced Hermes V1 + xLAM-60k pool (138,824 records → 117,760 tensorized instances) for 3 epochs (`bf16`, effective batch 128, seed 42), evaluates all frozen Tier 1 + Tier 2 splits, and writes `results/v3_3/`.
 3. **Run hosted-LLM baselines (`LLM-only`) and the abstention `Router` merge:**
    ```bash
-   cp .env.example .env   # set BASE_URL, API_KEY, BASE_LLM_MODEL
+   cp .env.example .env   # set HF_INFERENCE_TOKEN (or HF_TOKEN; defaults hit the HF router)
    python scripts/eval_llm_local.py --config configs/llm_eval_v3_3.yaml
    ```
 4. **Run plain-JSON partial-fill collaboration (`HybridFill`, `HybridFill+Schema`):**

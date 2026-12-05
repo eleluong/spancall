@@ -129,9 +129,11 @@ MAX_TURNS      = 12
 TASK_LIMIT     = 0             # 0 = all 10 Simple τ-bench Retail tasks
 OUT_DIR        = Path("results/agentic/tau_retail_v3_3")
 
-# Defaults matching .env.example (no default API_KEY / HF_TOKEN).
-DEFAULT_BASE_URL  = "https://api.novita.ai/openai/v1"
-DEFAULT_LLM_MODEL = "google/gemma-4-26b-a4b-it"
+# Defaults matching .env.example: Hugging Face Inference Providers router.
+# The router authenticates with the Hugging Face token, so API_KEY falls back
+# to HF_TOKEN when left blank.
+DEFAULT_BASE_URL  = "https://router.huggingface.co/v1"
+DEFAULT_LLM_MODEL = "google/gemma-4-26B-A4B-it"
 
 SPANCALL_CHECKPOINT = input(f"HF model repo ID or local dir [{DEFAULT_HF_REPO}]: ").strip() or DEFAULT_HF_REPO
 HF_TOKEN = getpass("Hugging Face token [optional — Enter to skip]: ").strip()
@@ -142,7 +144,7 @@ if HF_TOKEN:
 if BACKEND == "openai":
     BASE_URL = input(f"BASE_URL [{DEFAULT_BASE_URL}]: ").strip() or DEFAULT_BASE_URL
     LLM_MODEL = input(f"LLM_MODEL [{DEFAULT_LLM_MODEL}]: ").strip() or DEFAULT_LLM_MODEL
-    API_KEY = getpass("API_KEY: ").strip()
+    API_KEY = getpass("API_KEY [Enter = reuse HF token]: ").strip() or HF_TOKEN or ""
 else:
     BASE_URL = DEFAULT_BASE_URL
     LLM_MODEL = DEFAULT_LLM_MODEL

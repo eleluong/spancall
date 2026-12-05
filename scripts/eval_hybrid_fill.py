@@ -19,12 +19,12 @@ Usage::
 
     # Run for one specific model slug (matching results_lean_v3_3/llm/<slug>/)
     .venv/bin/python scripts/eval_hybrid_fill.py \\
-        --model openai/gpt-oss-120b --slug openai-gpt-oss-120b \\
-        --base-url-env BASE_URL --api-key-env API_KEY
+        --model google/gemma-4-26B-A4B-it --slug google-gemma-4-26b-a4b-it \\
+        --base-url-env BASE_URL --api-key-env HF_TOKEN
 
     # Retry only failed fill API calls
     .venv/bin/python scripts/eval_hybrid_fill.py \\
-        --model google/gemma-4-26b-a4b-it --slug google-gemma-4-26b-a4b-it \\
+        --model google/gemma-4-26B-A4B-it --slug google-gemma-4-26b-a4b-it \\
         --retry-errors
 
     # Offline deterministic smoke test (no network, no API key)

@@ -169,7 +169,10 @@ When you call `caller(utterance, tools, now="2026-10-23")`, here is the exact pa
 Use `scripts/probe.py` to interactively test or inspect predictions from a local checkpoint.
 
 ### Run Local LLM & HybridFill Evaluations
-Copy `.env.example` to `.env`, set `BASE_URL`, `API_KEY`, and `BASE_LLM_MODEL`, then run:
+Copy `.env.example` to `.env` and set `HF_TOKEN`. The defaults target the Hugging Face
+Inference Providers router (`https://router.huggingface.co/v1`) with
+`google/gemma-4-26B-A4B-it`; override `BASE_URL` / `BASE_LLM_MODEL` for any other
+OpenAI-compatible endpoint (then set `API_KEY` too). Then run:
 
 ```bash
 python scripts/eval_llm_local.py --config configs/llm_eval_v3_3.yaml

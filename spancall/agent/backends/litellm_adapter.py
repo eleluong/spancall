@@ -8,6 +8,11 @@ unit tests never require the SDK.
 Environment configuration: a repository-root ``.env`` file (or the process
 environment) may supply ``BASE_URL``, ``API_KEY`` and ``BASE_LLM_MODEL`` so a
 live endpoint can be used without hard-coding credentials.
+
+The default endpoint is the Hugging Face Inference Providers router
+(``https://router.huggingface.co/v1``, OpenAI-compatible), which authenticates
+with a Hugging Face token. ``API_KEY`` therefore falls back to ``HF_TOKEN`` /
+``HUGGING_FACE_TOKEN`` so a token-only ``.env`` works out of the box.
 """
 
 from __future__ import annotations
@@ -19,6 +24,61 @@ from typing import Any, Dict, List, Optional, Union
 
 from spancall.agent.backends.base import BaseLLMBackend
 from spancall.data.schema import ToolDefinition
+
+#: Hugging Face Inference Providers router (OpenAI-compatible).
+DEFAULT_LLM_BASE_URL = "https://router.huggingface.co/v1"
+#: Model served by the router by default.
+DEFAULT_LLM_MODEL = "google/gemma-4-26B-A4B-it"
+
+#: Bearer-key candidates, in priority order. ``HF_INFERENCE_TOKEN`` is a
+#: dedicated inference-only token, so it wins over the general hub token.
+_API_KEY_VARS = ("API_KEY", "HF_INFERENCE_TOKEN", "HF_TOKEN", "HF_INFERENCE_API_KEY", "HUGGING_FACE_TOKEN")
+
+
+def resolve_api_key(
+    api_key: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    *,
+    include_openai_env: bool = True,
+) -> Optional[str]:
+    """Resolve an API key with the repo ``.env`` winning over the process env.
+
+    ``API_KEY`` is preferred, then the Hugging Face token variables
+    (``HF_INFERENCE_TOKEN`` > ``HF_TOKEN`` > ``HUGGING_FACE_TOKEN``; the HF
+    router accepts any of them as the bearer key), then ``OPENAI_API_KEY``.
+    """
+    env = env or {}
+    for var in _API_KEY_VARS:
+        if api_key:
+            return api_key
+        value = env.get(var) or os.environ.get(var)
+        if value:
+            return value
+    if include_openai_env:
+        return os.environ.get("OPENAI_API_KEY")
+    return api_key
+
+
+def resolve_base_url(base_url: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> str:
+    """Resolve the OpenAI-compatible base URL, defaulting to the HF router."""
+    env = env or {}
+    return (
+        base_url
+        or env.get("BASE_URL")
+        or os.environ.get("BASE_URL")
+        or DEFAULT_LLM_BASE_URL
+    )
+
+
+def resolve_model_id(model_id: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> str:
+    """Resolve the model id, defaulting to the router's default model."""
+    env = env or {}
+    return (
+        model_id
+        or env.get("BASE_LLM_MODEL")
+        or os.environ.get("BASE_LLM_MODEL")
+        or DEFAULT_LLM_MODEL
+    )
 
 
 def _load_dotenv_values(path: Union[str, Path] = ".env") -> Dict[str, str]:
@@ -100,7 +160,9 @@ class UniversalAPIBackend(BaseLLMBackend):
 
     Constructor arguments win over a repository-root ``.env`` file, which
     wins over the process environment: ``api_base`` / ``BASE_URL``,
-    ``api_key`` / ``API_KEY``, ``model_id`` / ``BASE_LLM_MODEL``.
+    ``api_key`` / ``API_KEY``, ``model_id`` / ``BASE_LLM_MODEL``. Missing
+    values default to the Hugging Face router, ``google/gemma-4-26B-A4B-it``
+    and a token resolved from ``HF_TOKEN`` / ``HUGGING_FACE_TOKEN``.
     """
 
     def __init__(
@@ -113,9 +175,9 @@ class UniversalAPIBackend(BaseLLMBackend):
         max_context_tokens: int = 32768,
     ) -> None:
         env = _load_dotenv_values(env_path)
-        self.model_id = model_id or env.get("BASE_LLM_MODEL") or os.environ.get("BASE_LLM_MODEL") or ""
-        self.api_base = api_base or env.get("BASE_URL") or os.environ.get("BASE_URL")
-        self.api_key = api_key or env.get("API_KEY") or os.environ.get("API_KEY")
+        self.model_id = resolve_model_id(model_id, env)
+        self.api_base = resolve_base_url(api_base, env)
+        self.api_key = resolve_api_key(api_key, env)
         self.timeout = timeout
         self.max_context_tokens = int(max_context_tokens)
 

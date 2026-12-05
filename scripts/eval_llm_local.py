@@ -25,8 +25,8 @@ Usage::
 
     # Single model ad-hoc
     .venv/bin/python scripts/eval_llm_local.py \\
-        --model openai/gpt-oss-120b --slug gpt-oss-120b \\
-        --base-url-env LLM_BASE_URL --api-key-env LLM_API_KEY
+        --model google/gemma-4-26B-A4B-it --slug gemma-4-26b-a4b-it \\
+        --base-url-env LLM_BASE_URL --api-key-env HF_TOKEN
 
     # Offline deterministic smoke test (no network, no API key)
     .venv/bin/python scripts/eval_llm_local.py \\
@@ -176,11 +176,14 @@ def _resolve_model_specs(args: argparse.Namespace) -> List[Dict[str, Any]]:
             merged["slug"] = slug
             specs.append(merged)
     else:
-        model_val = args.model or _env_first(args.model_env, "BASE_LLM_MODEL", "LLM_MODEL")
-        if not model_val:
-            raise SystemExit(
-                f"Pass --config <yaml>, --model <model_id>, or set {args.model_env} in .env/environment."
-            )
+        # Default to the HF router's default model so the CLI works out of the box.
+        from spancall.agent.backends.litellm_adapter import resolve_model_id
+
+        model_val = (
+            args.model
+            or _env_first(args.model_env, "BASE_LLM_MODEL", "LLM_MODEL")
+            or resolve_model_id()
+        )
         slug = args.slug or _slugify(model_val)
         spec = dict(defaults)
         spec.update({
@@ -201,18 +204,32 @@ def _make_openai_client(spec: Dict[str, Any]) -> Any:
     except ImportError as exc:
         raise SystemExit("openai package is required: pip install openai") from exc
 
+    from spancall.agent.backends.litellm_adapter import resolve_base_url
+
     api_key_env = spec.get("api_key_env") or "API_KEY"
-    api_key = _env_first(str(api_key_env), "API_KEY", "LLM_API_KEY", "OPENAI_API_KEY") or spec.get("default_api_key")
+    # The HF router accepts a Hugging Face token as the bearer key, so fall
+    # through the token variables when the named one is unset.
+    api_key = _env_first(
+        str(api_key_env),
+        "API_KEY",
+        "HF_INFERENCE_TOKEN",
+        "HF_TOKEN",
+        "HUGGING_FACE_TOKEN",
+        "LLM_API_KEY",
+        "OPENAI_API_KEY",
+    ) or spec.get("default_api_key")
     if not api_key:
         raise SystemExit(
             f"[eval_llm_local] {api_key_env} is not set for model '{spec['slug']}'. "
-            f"Export {api_key_env} (or put it in .env), or pass --fake-responses."
+            f"Export {api_key_env} (or HF_INFERENCE_TOKEN / HF_TOKEN / API_KEY in .env), "
+            f"or pass --fake-responses."
         )
-    base_url = spec.get("base_url") or _env_first(spec.get("base_url_env"), "BASE_URL", "LLM_BASE_URL")
-    kwargs: Dict[str, Any] = {"api_key": api_key}
-    if base_url:
-        kwargs["base_url"] = base_url
-    return OpenAI(**kwargs)
+    base_url = (
+        spec.get("base_url")
+        or _env_first(spec.get("base_url_env"), "BASE_URL", "LLM_BASE_URL")
+        or resolve_base_url()
+    )
+    return OpenAI(api_key=api_key, base_url=base_url)
 
 
 def evaluate_model_on_split(
@@ -382,7 +399,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--slug", type=str, default=None, help="Short folder slug for outputs (default: slugified model name)")
     p.add_argument("--base-url", type=str, default=None, help="Explicit OpenAI-compatible base URL")
     p.add_argument("--base-url-env", type=str, default="BASE_URL", help="Env var holding base URL")
-    p.add_argument("--api-key-env", type=str, default="API_KEY", help="Env var holding API key")
+    p.add_argument(
+        "--api-key-env",
+        type=str,
+        default="API_KEY",
+        help="Env var holding API key (falls back to API_KEY / HF_TOKEN / HUGGING_FACE_TOKEN)",
+    )
     p.add_argument("--default-api-key", type=str, default=None, help="Fallback key (e.g. EMPTY for local vLLM)")
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--max-tokens", type=int, default=1024)

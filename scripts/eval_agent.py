@@ -320,7 +320,7 @@ def _make_loop(
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="SpanCall Comparative Agent Evaluation")
     parser.add_argument("--benchmark", type=str, default="custom_mock", choices=["tau_bench", "custom_mock", "long_trajectory"])
-    parser.add_argument("--llm_backend", type=str, default="google/gemma-4")
+    parser.add_argument("--llm_backend", type=str, default="google/gemma-4-26B-A4B-it")
     parser.add_argument("--backend", type=str, default="auto", choices=["auto", "universal", "deterministic"])
     parser.add_argument("--spancall_checkpoint", type=str, default=None)
     parser.add_argument("--calib_thresholds", type=str, default=None)

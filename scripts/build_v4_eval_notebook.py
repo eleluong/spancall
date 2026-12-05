@@ -149,8 +149,9 @@ ADV_LIMIT            = 500
 SEED                 = 42
 
 # --- Optional LLM Baseline & Live τ-bench Config ---
-LLM_MODEL            = os.environ.get("BASE_LLM_MODEL", "qwen3.8-flash")
-LLM_API_BASE         = os.environ.get("OPENAI_BASE_URL", "")
+# Defaults to the Hugging Face Inference Providers router, keyed by HF_TOKEN.
+LLM_MODEL            = os.environ.get("BASE_LLM_MODEL", "google/gemma-4-26B-A4B-it")
+LLM_API_BASE         = os.environ.get("BASE_URL", "https://router.huggingface.co/v1")
 LLM_PARITY_SPLITS    = ["fair_hermes_eval", "fair_xlam_eval"]
 LLM_PARITY_CONCURRENCY = 8
 EXISTING_LLM_DIR     = ""        # Optional: path to cached results/.../llm/ dir to compare at $0 API cost
@@ -165,9 +166,17 @@ if HF_TOKEN:
     os.environ["HF_TOKEN"] = HF_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
 
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+# The HF router accepts a Hugging Face token as the API key; fall back to it.
+OPENAI_API_KEY = (
+    os.environ.get("OPENAI_API_KEY")
+    or os.environ.get("API_KEY")
+    or os.environ.get("HF_INFERENCE_TOKEN")
+    or os.environ.get("HF_TOKEN")
+    or os.environ.get("HUGGING_FACE_TOKEN")
+    or ""
+)
 if (RUN_LLM_PARITY or RUN_TAU_LLM) and not OPENAI_API_KEY:
-    OPENAI_API_KEY = getpass("OpenAI-compatible API key (for LLM comparison / live τ-bench): ").strip()
+    OPENAI_API_KEY = getpass("API key (HF token) for LLM comparison / live τ-bench: ").strip()
 if OPENAI_API_KEY:
     os.environ["OPENAI_API_KEY"] = OPENAI_API_KEY
 

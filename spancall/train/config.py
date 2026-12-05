@@ -194,7 +194,10 @@ class AgentConfig:
     """Agent runtime configuration."""
     mode: str = "router"
     integration: str = "s_skip"
-    llm_model: str = "google/gemma-4"
+    # Hugging Face Inference Providers router (OpenAI-compatible, keyed by
+    # HF_TOKEN / HUGGING_FACE_TOKEN); override for any other endpoint.
+    llm_base_url: str = "https://router.huggingface.co/v1"
+    llm_model: str = "google/gemma-4-26B-A4B-it"
     max_turns: int = 15
     max_context_tokens: int = 32768
     keep_last_tool_turns: int = 8

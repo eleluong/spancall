@@ -154,12 +154,22 @@ def coerce_tools(tools: Sequence[ToolLike]) -> List[ToolDefinition]:
 
 
 def make_openai_client(base_url: Optional[str] = None, api_key: Optional[str] = None) -> Any:
-    """Build an OpenAI-SDK client; falls back to ``BASE_URL`` / ``API_KEY`` env vars."""
+    """Build an OpenAI-SDK client.
+
+    Falls back to ``BASE_URL`` / ``API_KEY`` env vars, then to the Hugging Face
+    Inference Providers router with a token resolved from ``HF_TOKEN`` /
+    ``HUGGING_FACE_TOKEN``.
+    """
     from openai import OpenAI  # lazy: optional dependency
 
+    from spancall.agent.backends.litellm_adapter import (
+        resolve_api_key,
+        resolve_base_url,
+    )
+
     return OpenAI(
-        base_url=base_url or os.environ.get("BASE_URL") or None,
-        api_key=api_key or os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY"),
+        base_url=resolve_base_url(base_url),
+        api_key=resolve_api_key(api_key),
     )
 
 

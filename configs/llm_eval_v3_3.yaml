@@ -7,7 +7,8 @@
 #   .venv/bin/python scripts/eval_llm_local.py --config configs/llm_eval_v3_3.yaml --only gpt-oss-120b
 #
 # Secrets NEVER live in this file; each entry names environment variables
-# (loaded from the shell or repo-root .env).
+# (loaded from the shell or repo-root .env). The default endpoint is the
+# Hugging Face Inference Providers router, which authenticates with HF_TOKEN.
 
 eval_dir: data/eval_v3_3
 results_dir: results/v3_3
@@ -23,25 +24,25 @@ defaults:
   max_retries: 4
 
 models:
-  - slug: gpt-oss-120b
+  # Default: Hugging Face Inference Providers router, keyed by HF_TOKEN.
+  - slug: google-gemma-4-26b-a4b-it
     model_env: BASE_LLM_MODEL
+    model: google/gemma-4-26B-A4B-it
+    base_url_env: BASE_URL
+    api_key_env: HF_TOKEN
+    enabled: true
+
+  - slug: gpt-oss-120b
     model: openai/gpt-oss-120b
     base_url_env: BASE_URL
-    api_key_env: API_KEY
-    enabled: true
+    api_key_env: HF_TOKEN
+    enabled: false
 
   - slug: qwen3-32b
     model: Qwen/Qwen3-32B
     base_url_env: BASE_URL
-    api_key_env: API_KEY
+    api_key_env: HF_TOKEN
     enabled: false
-
-  - slug: qwen3.8-flash
-    model_env: BASE_LLM_MODEL
-    model: qwen3.8-flash
-    base_url_env: BASE_URL
-    api_key_env: API_KEY
-    enabled: true
 
   - slug: local-vllm
     model: local-model

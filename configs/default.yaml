@@ -137,7 +137,11 @@ probe:                        # E0 traffic probe (D7)
 agent:
   mode: "router"               # llm_only, spancall_only, router, shadow
   integration: "s_skip"         # s_skip, s_inject, s_hint
-  llm_model: "google/gemma-4"
+  # Hugging Face Inference Providers router (OpenAI-compatible). It
+  # authenticates with HF_TOKEN / HUGGING_FACE_TOKEN; set API_KEY only for a
+  # different OpenAI-compatible endpoint.
+  llm_base_url: "https://router.huggingface.co/v1"
+  llm_model: "google/gemma-4-26B-A4B-it"
   max_turns: 15
   max_context_tokens: 16384
   keep_last_tool_turns: 8

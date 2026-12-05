@@ -16,8 +16,13 @@ from typing import Any, Dict, List, Optional, Union
 
 from spancall.agent.backends.base import BaseLLMBackend
 from spancall.agent.backends.litellm_adapter import (
+    DEFAULT_LLM_BASE_URL,
+    DEFAULT_LLM_MODEL,
     _load_dotenv_values,
     _tool_definitions_to_openai,
+    resolve_api_key,
+    resolve_base_url,
+    resolve_model_id,
 )
 from spancall.data.schema import ToolDefinition
 
@@ -65,19 +70,9 @@ class OpenAIAPIBackend(BaseLLMBackend):
         client: Any = None,
     ) -> None:
         env = _load_dotenv_values(env_path)
-        self.model_id = (
-            model_id
-            or env.get("BASE_LLM_MODEL")
-            or os.environ.get("BASE_LLM_MODEL")
-            or ""
-        )
-        self.api_base = api_base or env.get("BASE_URL") or os.environ.get("BASE_URL")
-        self.api_key = (
-            api_key
-            or env.get("API_KEY")
-            or os.environ.get("API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-        )
+        self.model_id = resolve_model_id(model_id, env)
+        self.api_base = resolve_base_url(api_base, env)
+        self.api_key = resolve_api_key(api_key, env)
         self.timeout = float(timeout)
         self.max_context_tokens = int(max_context_tokens)
         self.max_tokens = max_tokens
