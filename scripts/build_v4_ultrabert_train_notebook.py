@@ -123,14 +123,14 @@ MAX_SPAN_WIDTH      = 16
 MAX_CANDS           = 1024
 MAX_DEV_ROWS        = 2000      # Per-source cap on dev rows to keep tensorization & eval fast
 
-# --- Data & Training Knobs (quick-test default: 0.2 fraction x 2 epochs; set 1.0 x 3 for full run) ---
+# --- Data & Training Knobs (full run: 1.0 fraction x 3 epochs; set 0.2 x 2 for quick test) ---
 HF_DATASET_ID          = "convoicon/spancall"
 HF_DATASET_CONFIG      = "v4"
 DATA_SOURCES           = ["hermes", "xlam"]
-DATA_FRACTION          = 0.2       # Fraction of each source's train split to tensorize & train on (1.0 = full)
+DATA_FRACTION          = 1.0       # Fraction of each source's train split to tensorize & train on (1.0 = full)
 BALANCE_HERMES_TO_XLAM = True      # Match v3.3: upsample Hermes 1:1 with xLAM using fresh per-copy jitter_seed
 NUM_WORKERS            = min(8, os.cpu_count() or 2)  # Match actual CPU cores to avoid oversubscription on 2-core Colab
-NUM_EPOCHS             = 2
+NUM_EPOCHS             = 3
 MICRO_BATCH_SIZE       = 8
 EFFECTIVE_BATCH        = 128
 MAX_TOKENS_PER_BATCH   = 16384

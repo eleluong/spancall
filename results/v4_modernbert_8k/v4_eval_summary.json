@@ -1,0 +1,22 @@
+{
+  "hermes_eval": {
+    "n": 2000,
+    "exact_payload_match": 0.351,
+    "tool_accuracy": 0.5995,
+    "param_f1": 0.504959661420447,
+    "hit_rate": 0.7305,
+    "precision_at_hit": 0.46269678302532513,
+    "false_hit_rate_on_a": 0.5769230769230769,
+    "wall_s": 128.9
+  },
+  "xlam_eval": {
+    "n": 2000,
+    "exact_payload_match": 0.513,
+    "tool_accuracy": 0.7215,
+    "param_f1": 0.6646430578976954,
+    "hit_rate": 0.723,
+    "precision_at_hit": 0.6479944674965422,
+    "false_hit_rate_on_a": 0.5265060240963856,
+    "wall_s": 44.5
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "flow": "lean",
+  "saved_at": "2026-12-05T09:47:43.687739+00:00",
+  "step": 5757,
+  "lr_encoder": 3e-05,
+  "lr_head": 0.0001,
+  "use_lora": false,
+  "lora_param_count": 0
+}

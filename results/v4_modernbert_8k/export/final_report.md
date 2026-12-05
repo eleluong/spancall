@@ -1,6 +1,6 @@
 # SpanCall Lean v3.3 — Benchmark Report
 
-> **Audit:** ✅ PASS · **Commit:** `92e2f04` · **Eval:** `/workspace/spancall/data/eval_v3_3` (1:1 matched Hermes & xLAM) · **Bootstrap:** `0` resamples
+> **Audit:** ✅ PASS · **Commit:** `a3201bd` · **Eval:** `/workspace/spancall/data/eval_v3_3` (1:1 matched Hermes & xLAM) · **Bootstrap:** `0` resamples
 
 ---
 
@@ -12,13 +12,13 @@ Both `fair_hermes_eval` and `fair_xlam_eval` have **identical** size and `(cohor
 
 | System | Hermes `exact_F` | xLAM `exact_F` | **Macro `exact_F`** | Hermes `param_F1` | xLAM `param_F1` | **Macro `param_F1`** |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **SpanCall v3.3** (fast path) | 63.7% | 75.4% | **69.6%** | 76.0% | 79.2% | **77.6%** |
+| **SpanCall v3.3** (fast path) | 64.1% | 74.5% | **69.3%** | 76.1% | 77.9% | **77.0%** |
 
 ### 1b. Speed, Cost & Safety (Macro Average across Hermes + xLAM)
 
 | System | Mean Lat. (`p50` / `p90`) | Speedup vs. LLM | Tokens / Row (`in + out`) | Token Savings | LLM Calls | `hit_F` | `false_hit_A` | API Errs |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **SpanCall v3.3** (fast path) | 116.4 ms (`89.8` / `201.9`) | — | 0.0 (`0+0`) | — | 0.0% | 89.3% | 66.4% | 0 |
+| **SpanCall v3.3** (fast path) | 112.6 ms (`79.9` / `188.0`) | — | 0.0 (`0+0`) | — | 0.0% | 89.1% | 66.2% | 0 |
 
 ---
 
@@ -26,10 +26,10 @@ Both `fair_hermes_eval` and `fair_xlam_eval` have **identical** size and `(cohor
 
 | Corpus | Type | $n_F$ | SpanCall v3.3 | Δ (`SpanCall − LLM`) |
 | :--- | :--- | ---: | ---: | ---: |
-| Hermes | Normal | 1108 | **69.3%** | — |
-| Hermes | Complex | 169 | **27.2%** | — |
-| xLAM | Normal | 1108 | **83.6%** | — |
-| xLAM | Complex | 169 | **21.9%** | — |
+| Hermes | Normal | 1108 | **69.6%** | — |
+| Hermes | Complex | 169 | **27.8%** | — |
+| xLAM | Normal | 1108 | **81.7%** | — |
+| xLAM | Complex | 169 | **27.2%** | — |
 
 ---
 
@@ -37,13 +37,13 @@ Both `fair_hermes_eval` and `fair_xlam_eval` have **identical** size and `(cohor
 
 | Corpus | Tools | $n_F$ | SpanCall v3.3 |
 | :--- | :--- | ---: | ---: |
-| Hermes | `1-2` | 1165 | **66.4%** |
-| Hermes | `3-5` | 112 | **35.7%** |
-| Hermes | **`shared 1-5`** | 1277 | **63.7%** |
-| xLAM | `1-2` | 512 | **77.5%** |
-| xLAM | `3-5` | 637 | **74.3%** |
-| xLAM | `6-10` | 128 | **72.7%** |
-| xLAM | **`shared 1-5`** | 1149 | **75.7%** |
+| Hermes | `1-2` | 1165 | **66.9%** |
+| Hermes | `3-5` | 112 | **34.8%** |
+| Hermes | **`shared 1-5`** | 1277 | **64.1%** |
+| xLAM | `1-2` | 512 | **74.8%** |
+| xLAM | `3-5` | 637 | **74.7%** |
+| xLAM | `6-10` | 128 | **71.9%** |
+| xLAM | **`shared 1-5`** | 1149 | **74.8%** |
 
 ---
 
@@ -51,14 +51,14 @@ Both `fair_hermes_eval` and `fair_xlam_eval` have **identical** size and `(cohor
 
 | Corpus | Split | $n$ | $n_F$ | `exact_F` | `hit_F` | `param_F1` | `false_hit_A` | Mean Lat. (`p50`) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hermes | Full ID Eval | 1,829 | 1,367 | **60.9%** | 89.5% | 73.3% | 63.9% | 157.6 ms (`120.4`) |
-| xLAM | Full ID Eval | 6,811 | 4,571 | **74.3%** | 86.8% | 78.2% | 65.6% | 82.9 ms (`66.9`) |
-| Hermes | OOD Schema | 1,599 | 1,204 | **60.5%** | 85.5% | 71.3% | 66.8% | 128.5 ms (`105.7`) |
-| xLAM | OOD Schema | 7,227 | 5,010 | **78.3%** | 88.1% | 73.3% | 70.1% | 84.0 ms (`67.1`) |
-| Hermes | OOD Paraphrase | 1,342 | 1,341 | **65.7%** | 86.7% | 74.7% | 100.0% | 126.1 ms (`100.9`) |
-| xLAM | OOD Paraphrase | 6,876 | 6,868 | **77.6%** | 87.6% | 76.7% | 87.5% | 77.0 ms (`62.9`) |
-| Hermes | Adversarial (A-only) | 500 | 0 | — | — | — | 81.2% | 187.2 ms (`129.2`) |
-| xLAM | Adversarial (A-only) | 500 | 0 | — | — | — | 79.6% | 99.5 ms (`66.8`) |
+| Hermes | Full ID Eval | 1,829 | 1,367 | **61.2%** | 89.2% | 73.1% | 65.2% | 177.9 ms (`112.6`) |
+| xLAM | Full ID Eval | 6,811 | 4,571 | **72.3%** | 86.5% | 76.2% | 65.0% | 88.2 ms (`66.1`) |
+| Hermes | OOD Schema | 1,599 | 1,204 | **64.0%** | 89.0% | 74.5% | 67.8% | 123.9 ms (`97.7`) |
+| xLAM | OOD Schema | 7,227 | 5,010 | **80.4%** | 88.8% | 75.5% | 71.3% | 88.6 ms (`66.9`) |
+| Hermes | OOD Paraphrase | 1,342 | 1,341 | **66.2%** | 89.9% | 75.9% | 100.0% | 138.7 ms (`103.5`) |
+| xLAM | OOD Paraphrase | 6,876 | 6,868 | **77.7%** | 87.4% | 76.2% | 87.5% | 80.4 ms (`61.6`) |
+| Hermes | Adversarial (A-only) | 4,285 | 0 | — | — | — | 83.6% | 209.5 ms (`131.1`) |
+| xLAM | Adversarial (A-only) | 5,000 | 0 | — | — | — | 78.5% | 99.2 ms (`70.6`) |
 
 ---
 
@@ -66,8 +66,8 @@ Both `fair_hermes_eval` and `fair_xlam_eval` have **identical** size and `(cohor
 
 | Epoch | Train Loss | `dev_hermes` `exact_call` | `dev_xlam` `exact_call` | **Macro Dev `exact_call`** | Best |
 | :---: | ---: | ---: | ---: | ---: | :---: |
-| 1 | 1.5332 | 75.9% | 81.5% | **78.7%** |  |
-| 2 | 0.3696 | 77.0% | 81.3% | **79.1%** | ⭐ |
+| 1 | 2.0251 | 82.2% | 83.6% | **82.9%** |  |
+| 2 | 0.4533 | 84.8% | 84.8% | **84.8%** | ⭐ |
 
 ---
 
@@ -76,9 +76,9 @@ Both `fair_hermes_eval` and `fair_xlam_eval` have **identical** size and `(cohor
 <details>
 <summary>Frozen dataset manifest & SHA256 hashes (12 splits)</summary>
 
-- **Manifest SHA256:** `06518f33fa059c4ae82b4dba4f17f8c7696828c15fd2ba68a110b405752c2218`
-- **Template Stamp:** `1e62a355a351ae531c64f137a5d66cf873de81c2987829243a1559cda6b25cf2`
-- **Generated (UTC):** `2026-12-04T10:16:32.459766+00:00`
+- **Manifest SHA256:** `eea42a9d6d0ef78f64457919f41877e87fd7d8b5f896728a853029e29e6fef8f`
+- **Template Stamp:** `f425b86191ed6bbb1eed5dcdd9b0f55b967aefd965d04b9d5552bb5153f2cc58`
+- **Generated (UTC):** `2026-12-05T10:17:29.634851+00:00`
 
 | Split | Tier | Corpus | `n` | SHA256 (prefix) |
 | :--- | :--- | :--- | ---: | :---: |
@@ -88,8 +88,8 @@ Both `fair_hermes_eval` and `fair_xlam_eval` have **identical** size and `(cohor
 | `full_xlam_test_ood_schema` | `tier2_full` | `xlam` | 7,227 | `4034d01e6e95` |
 | `full_hermes_test_ood_para` | `tier2_full` | `hermes` | 1,342 | `a3777f1c2620` |
 | `full_xlam_test_ood_para` | `tier2_full` | `xlam` | 6,876 | `c9eb9a530b93` |
-| `full_hermes_test_adversarial` | `tier2_full` | `hermes` | 500 | `961e0aabe5bf` |
-| `full_xlam_test_adversarial` | `tier2_full` | `xlam` | 500 | `3f3aff902783` |
+| `full_hermes_test_adversarial` | `tier2_full` | `hermes` | 4,285 | `2195be3735c7` |
+| `full_xlam_test_adversarial` | `tier2_full` | `xlam` | 5,000 | `52b660cf5a34` |
 | `fair_hermes_eval` | `tier1_fair` | `hermes` | 1,735 | `5d472f5097ef` |
 | `fair_xlam_eval` | `tier1_fair` | `xlam` | 1,735 | `dc01712e582f` |
 | `fair_eval_combined` | `tier1_fair` | `combined` | 3,470 | `8665f9443038` |

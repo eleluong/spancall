@@ -1,0 +1,9 @@
+split,corpus,bucket,system,n_total,n_F,exact_F,param_F1
+fair_hermes_eval,hermes,1-2,spancall_v3_3,1583,1165,0.6686695278969957,0.783630822812364
+fair_hermes_eval,hermes,3-5,spancall_v3_3,151,112,0.3482142857142857,0.5794066317626527
+fair_hermes_eval,hermes,6-10,spancall_v3_3,1,0,0.0,0.0
+fair_hermes_eval,hermes,shared_1-5,spancall_v3_3,1734,1277,0.6405638214565388,0.7609831623766209
+fair_xlam_eval,xlam,1-2,spancall_v3_3,713,512,0.748046875,0.7799607072691552
+fair_xlam_eval,xlam,3-5,spancall_v3_3,856,637,0.7472527472527473,0.777639751552795
+fair_xlam_eval,xlam,6-10,spancall_v3_3,166,128,0.71875,0.7791666666666666
+fair_xlam_eval,xlam,shared_1-5,spancall_v3_3,1569,1149,0.7476066144473456,0.7787014154122668

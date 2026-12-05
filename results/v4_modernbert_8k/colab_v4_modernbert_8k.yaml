@@ -1,0 +1,84 @@
+experiment:
+  name: spancall_v4_modernbert_8k
+  seed: 42
+  output_dir: /workspace/spancall/results/v4_modernbert_8k
+  data_dir: /workspace/spancall/data/tensorized_v4_modernbert_8k_h20_x20_bal
+data:
+  fraction: 1.0
+  pack_tools: 6
+  max_calls: 1
+  call_min_prob: 0.25
+  call_min_prob_ratio: 0.5
+  recent:
+    k_recent: 64
+    context_budget_tokens: 5120
+  sources:
+  - name: hermes
+    hub_id: NousResearch/hermes-function-calling-v1
+    configs:
+    - func_calling_singleturn
+    - func_calling
+    - glaive_func_calling
+    - json_mode_agentic
+    - json_mode_singleturn
+    local_path: null
+  - name: xlam
+    hub_id: Salesforce/xlam-function-calling-60k
+    single_call_only: true
+    local_path: null
+    path: null
+  stratum_mix:
+    natural_f: 0.55
+    paraphrase_f: 0.15
+    swap_distractor_f: 0.1
+    abstention_a: 0.2
+  schema_split:
+    train_ratio: 0.8
+    dev_ratio: 0.05
+    calib_ratio: 0.05
+    test_ood_schema_ratio: 0.1
+    seed: 42
+    id_holdout_ratio: 0.1
+model:
+  backbone_name: answerdotai/ModernBERT-large
+  trust_remote_code: false
+  head_dim: 256
+  max_seq_len: 8192
+  max_span_width: 16
+  dropout: 0.1
+  attn_implementation: auto
+  torch_dtype: fp32
+optimization:
+  learning_rate_encoder: 3.0e-05
+  learning_rate_head: 0.0001
+  weight_decay: 0.01
+  warmup_ratio: 0.06
+  layerwise_decay: 1.0
+  batch_size: 8
+  effective_batch_size: 128
+  max_tokens_per_batch: 12288
+  optimizer: adamw
+  scheduler: cosine_warmup
+  min_lr_ratio: 0.1
+  num_epochs: 2
+  mixed_precision: bf16
+  early_stopping_patience: 1
+  early_stopping_min_delta: 0.0001
+  restore_best_on_exit: true
+  max_pos: 1
+  lambda_pointer: 2.0
+  lambda_tool: 0.2
+  pointer_focal_gamma: 1.0
+  multi_pos_slot_weight: 1.5
+  early_stopping_agg: macro_mean
+training:
+  gradient_accumulation_steps: 16
+  gradient_checkpointing: false
+  eval_splits:
+  - dev_hermes
+  - dev_xlam
+  eval_limit: 5000
+calibration:
+  target_precision: 0.95
+  confidence_level: 0.95
+  temperature_scaling: true
