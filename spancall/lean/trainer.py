@@ -317,7 +317,7 @@ class LeanTrainer(BaseTrainer):
         self.layer_decay = float(
             layer_decay
             if layer_decay is not None
-            else (getattr(opt_cfg, "layerwise_decay", 0.85) if opt_cfg else 0.85)
+            else (getattr(opt_cfg, "layerwise_decay", 1.0) if opt_cfg else 1.0)
         )
         self.max_grad_norm = max_grad_norm
 
@@ -778,6 +778,16 @@ class LeanTrainer(BaseTrainer):
         n_span_batches = 0
         span_hits = 0.0
         n_span = 0
+        span_hits_ctx = 0.0
+        n_span_ctx = 0
+        span_hits_non_ctx = 0.0
+        n_span_non_ctx = 0
+        ctx_recent_tok_id: Optional[int] = None
+        if self.tokenizer is not None and hasattr(self.tokenizer, "convert_tokens_to_ids"):
+            _cid = self.tokenizer.convert_tokens_to_ids("<|ctx_recent|>")
+            _unk = getattr(self.tokenizer, "unk_token_id", None)
+            if isinstance(_cid, int) and _cid >= 0 and _cid != _unk:
+                ctx_recent_tok_id = _cid
         tool_hits = 0
         n_tool = 0
         tool_hits_multi = 0
@@ -856,6 +866,28 @@ class LeanTrainer(BaseTrainer):
                     span_hits += float((acc_t * valid).sum().item())
                     n_span += int(valid.sum().item())
                     n_span_batches += 1
+                    if ctx_recent_tok_id is not None and "cand_starts" in b and "input_ids" in b:
+                        ids_b = b["input_ids"]
+                        has_ctx = ids_b == ctx_recent_tok_id
+                        first_ctx = torch.where(
+                            has_ctx.any(-1),
+                            has_ctx.int().argmax(-1),
+                            torch.full((ids_b.size(0),), ids_b.size(1), dtype=torch.long, device=ids_b.device),
+                        )
+                        pos_raw = b["pos_indices"]
+                        pos0 = pos_raw[..., 0] if pos_raw.dim() == 3 else pos_raw
+                        cs_b = b["cand_starts"]
+                        safe_pos0 = pos0.clamp(min=0, max=max(cs_b.size(-1) - 1, 0))
+                        if cs_b.dim() == 3:
+                            pos_start = cs_b.gather(-1, safe_pos0.unsqueeze(-1)).squeeze(-1)
+                        else:
+                            pos_start = cs_b.gather(-1, safe_pos0)
+                        is_ctx = valid & (pos_start >= first_ctx.unsqueeze(-1))
+                        is_non_ctx = valid & ~is_ctx
+                        span_hits_ctx += float((acc_t * is_ctx).sum().item())
+                        n_span_ctx += int(is_ctx.sum().item())
+                        span_hits_non_ctx += float((acc_t * is_non_ctx).sum().item())
+                        n_span_non_ctx += int(is_non_ctx.sum().item())
                     # vacuous / unsupervised params (valid == False) do not
                     # block an exact call match; supervised ones must all hit.
                     # W0.3: rows with ZERO supervised parameters (e.g. Stratum-A)
@@ -970,6 +1002,12 @@ class LeanTrainer(BaseTrainer):
             "n": float(n_span),
             "n_span": float(n_span),
         }
+        if n_span_ctx > 0:
+            res["span_acc_ctx_recent"] = span_hits_ctx / n_span_ctx
+            res["n_span_ctx_recent"] = float(n_span_ctx)
+        if n_span_non_ctx > 0:
+            res["span_acc_non_ctx"] = span_hits_non_ctx / n_span_non_ctx
+            res["n_span_non_ctx"] = float(n_span_non_ctx)
         if n_exact_t1 > 0:
             res["exact_call_t1"] = exact_hits_t1 / n_exact_t1
             res["n_exact_t1"] = float(n_exact_t1)
@@ -1007,8 +1045,13 @@ class LeanTrainer(BaseTrainer):
                 ptr_str = f" ptr={res['eval_pointer_loss_micro']:.4f}"
             if math.isfinite(res["eval_tool_loss_micro"]):
                 ptr_str += f" tool={res['eval_tool_loss_micro']:.4f}"
+            seg_str = ""
+            if n_span_ctx > 0 or n_span_non_ctx > 0:
+                _ctx_s = f"{res['span_acc_ctx_recent']:.4f}(n={n_span_ctx})" if n_span_ctx > 0 else "n/a"
+                _utt_s = f"{res['span_acc_non_ctx']:.4f}(n={n_span_non_ctx})" if n_span_non_ctx > 0 else "n/a"
+                seg_str = f" ctx_span={_ctx_s} non_ctx_span={_utt_s}"
             print(
-                f"[lean-eval:{split_label}] span_acc={overall_span_acc:.4f} (n={n_span}) "
+                f"[lean-eval:{split_label}] span_acc={overall_span_acc:.4f} (n={n_span}){seg_str} "
                 f"loss={res['eval_loss']:.4f} (batchmean={res['eval_loss_batchmean']:.4f})"
                 f"{ptr_str}{tool_str}",
                 flush=True,
@@ -1390,6 +1433,10 @@ class LeanTrainer(BaseTrainer):
                     "eval_pointer_loss": _f("eval_pointer_loss_micro"),
                     "eval_tool_loss": _f("eval_tool_loss_micro"),
                     "span_acc": _f("span_acc"),
+                    "span_acc_ctx_recent": _f("span_acc_ctx_recent"),
+                    "n_span_ctx_recent": _f("n_span_ctx_recent"),
+                    "span_acc_non_ctx": _f("span_acc_non_ctx"),
+                    "n_span_non_ctx": _f("n_span_non_ctx"),
                     # canonical name; ``exact_payload_match`` is the deprecated
                     # alias whose MEANING changed (it used to equal span_acc), so
                     # it is persisted under both names to keep old logs readable

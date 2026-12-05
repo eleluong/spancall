@@ -50,7 +50,7 @@ class OptimizationConfig:
     learning_rate_head: float = 1e-4
     weight_decay: float = 0.01
     warmup_ratio: float = 0.06
-    layerwise_decay: float = 0.90
+    layerwise_decay: float = 1.0
     max_grad_norm: float = 1.0
     batch_size: int = 64
     num_epochs: int = 4
