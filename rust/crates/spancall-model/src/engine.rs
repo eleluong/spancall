@@ -5,7 +5,7 @@ use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::VarBuilder;
 
 use crate::config::{BackboneKind, ResolveConfig};
-use crate::heads::{extract_cls_embedding, gather_token_embeddings, LeanPointerHead, ToolHead};
+use crate::heads::{LeanPointerHead, ToolHead};
 use crate::modernbert::ModernBertEncoder;
 use crate::ultrabert::UltraBertEncoder;
 
@@ -175,21 +175,24 @@ impl SpanCallEngine {
     ) -> Result<Step1Output> {
         let t_enc = Instant::now();
         let h = self.encode(input_ids, attention_mask)?;
+        self.device.synchronize()?;
         let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 
         let t_heads = Instant::now();
         let b = tool_positions.len();
-        let t = tool_positions.first().map(|r| r.len()).unwrap_or(0);
-        let flat_pos: Vec<i64> = tool_positions.iter().flat_map(|r| r.iter().copied()).collect();
-        let pos_t = Tensor::from_vec(flat_pos, (b, t), &self.device)?;
-        let tool_h = gather_token_embeddings(&h, &pos_t)?;
-        let cls_t = match cls_positions {
-            Some(cp) => Some(Tensor::from_vec(cp.to_vec(), b, &self.device)?),
-            None => None,
+        let row_lens: Vec<usize> = input_ids.iter().map(|r| r.len()).collect();
+        let tool_slices: Vec<&[i64]> = tool_positions.iter().map(|r| r.as_slice()).collect();
+        let default_cls;
+        let cls_slice: &[i64] = match cls_positions {
+            Some(cp) => cp,
+            None => {
+                default_cls = vec![0i64; b];
+                &default_cls
+            }
         };
-        let cls_h = extract_cls_embedding(&h, cls_t.as_ref())?;
-        let logits = self.tool_head.forward(&tool_h, Some(&cls_h))?;
-        let tool_logits = logits.to_vec2::<f32>()?;
+        let tool_logits = self
+            .tool_head
+            .forward_flat(&h, &row_lens, &tool_slices, cls_slice)?;
         let heads_ms = t_heads.elapsed().as_secs_f64() * 1000.0;
         Ok(Step1Output {
             tool_logits,
@@ -243,19 +246,21 @@ impl SpanCallEngine {
         let mask_t = Tensor::from_vec(flat_mask, (b, max_l), &self.device)?;
         let t_enc = Instant::now();
         let h = self.encoder.forward(&ids_t, &mask_t)?;
+        self.device.synchronize()?;
         let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 
         let t_heads = Instant::now();
-        for (bi, &ri) in pending.iter().enumerate() {
-            let r = &rows[ri];
-            let t = r.tool_positions.len();
-            let h_row = h.narrow(0, bi, 1)?.narrow(1, 0, r.input_ids.len())?;
-            let pos_t = Tensor::from_vec(r.tool_positions.clone(), (1, t), &self.device)?;
-            let tool_h = gather_token_embeddings(&h_row, &pos_t)?;
-            let cls_t = Tensor::from_vec(vec![r.cls_position], 1, &self.device)?;
-            let cls_h = extract_cls_embedding(&h_row, Some(&cls_t))?;
-            let logits = self.tool_head.forward(&tool_h, Some(&cls_h))?.to_vec2::<f32>()?;
-            results[ri] = Some(logits.into_iter().next().unwrap_or_default());
+        let row_lens: Vec<usize> = pending.iter().map(|&ri| rows[ri].input_ids.len()).collect();
+        let tool_slices: Vec<&[i64]> = pending
+            .iter()
+            .map(|&ri| rows[ri].tool_positions.as_slice())
+            .collect();
+        let cls_positions: Vec<i64> = pending.iter().map(|&ri| rows[ri].cls_position).collect();
+        let batched_logits =
+            self.tool_head
+                .forward_flat(&h, &row_lens, &tool_slices, &cls_positions)?;
+        for (&ri, logits) in pending.iter().zip(batched_logits.into_iter()) {
+            results[ri] = Some(logits);
         }
         let heads_ms = t_heads.elapsed().as_secs_f64() * 1000.0;
         let share = |ms: f64| ms / b as f64;
@@ -316,27 +321,34 @@ impl SpanCallEngine {
         let mask_t = Tensor::from_vec(flat_mask, (b, max_l), &self.device)?;
         let t_enc = Instant::now();
         let h = self.encoder.forward(&ids_t, &mask_t)?;
+        self.device.synchronize()?;
         let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 
-        // Heads run per row: K and C are ragged, so batching them would need
-        // extra padding for no real gain (the pointer head is a small MLP).
+        // Gather only unique candidate positions across all pending rows in one
+        // GPU pass (zero padding, single D2H sync) and score on CPU.
         let t_heads = Instant::now();
-        for (bi, &ri) in pending.iter().enumerate() {
-            let r = &rows[ri];
-            let k = r.param_positions.len();
-            let c = r.cand_starts.first().map(|v| v.len()).unwrap_or(0);
-            let h_row = h.narrow(0, bi, 1)?.narrow(1, 0, r.input_ids.len())?;
-            let pos_t = Tensor::from_vec(r.param_positions.clone(), (1, k), &self.device)?;
-            let param_h = gather_token_embeddings(&h_row, &pos_t)?;
-            let flat_s: Vec<i64> = r.cand_starts.iter().flat_map(|p| p.iter().copied()).collect();
-            let flat_e: Vec<i64> = r.cand_ends.iter().flat_map(|p| p.iter().copied()).collect();
-            let starts_t = Tensor::from_vec(flat_s, (1, k, c), &self.device)?;
-            let ends_t = Tensor::from_vec(flat_e, (1, k, c), &self.device)?;
-            let logits = self
-                .pointer_head
-                .forward(&param_h, &h_row, &starts_t, &ends_t)?
-                .to_vec3::<f32>()?;
-            results[ri] = Some(logits.into_iter().next().unwrap_or_default());
+        let row_lens: Vec<usize> = pending.iter().map(|&ri| rows[ri].input_ids.len()).collect();
+        let param_slices: Vec<&[i64]> = pending
+            .iter()
+            .map(|&ri| rows[ri].param_positions.as_slice())
+            .collect();
+        let starts_slices: Vec<&[Vec<i64>]> = pending
+            .iter()
+            .map(|&ri| rows[ri].cand_starts.as_slice())
+            .collect();
+        let ends_slices: Vec<&[Vec<i64>]> = pending
+            .iter()
+            .map(|&ri| rows[ri].cand_ends.as_slice())
+            .collect();
+        let batched_logits = self.pointer_head.score_batch_sparse(
+            &h,
+            &row_lens,
+            &param_slices,
+            &starts_slices,
+            &ends_slices,
+        )?;
+        for (&ri, logits) in pending.iter().zip(batched_logits.into_iter()) {
+            results[ri] = Some(logits);
         }
         let heads_ms = t_heads.elapsed().as_secs_f64() * 1000.0;
         let share = |ms: f64| ms / b as f64;
@@ -357,6 +369,7 @@ impl SpanCallEngine {
     ) -> Result<Step2Output> {
         let t_enc = Instant::now();
         let h = self.encode(input_ids, attention_mask)?;
+        self.device.synchronize()?;
         let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 
         let t_heads = Instant::now();
@@ -376,23 +389,17 @@ impl SpanCallEngine {
             });
         }
 
-        let flat_pos: Vec<i64> = param_positions.iter().flat_map(|r| r.iter().copied()).collect();
-        let pos_t = Tensor::from_vec(flat_pos, (b, k), &self.device)?;
-        let param_h = gather_token_embeddings(&h, &pos_t)?;
-
-        let flat_s: Vec<i64> = cand_starts
-            .iter()
-            .flat_map(|row| row.iter().flat_map(|p| p.iter().copied()))
-            .collect();
-        let flat_e: Vec<i64> = cand_ends
-            .iter()
-            .flat_map(|row| row.iter().flat_map(|p| p.iter().copied()))
-            .collect();
-        let starts_t = Tensor::from_vec(flat_s, (b, k, c), &self.device)?;
-        let ends_t = Tensor::from_vec(flat_e, (b, k, c), &self.device)?;
-
-        let span_logits_t = self.pointer_head.forward(&param_h, &h, &starts_t, &ends_t)?;
-        let span_logits = span_logits_t.to_vec3::<f32>()?;
+        let row_lens: Vec<usize> = input_ids.iter().map(|r| r.len()).collect();
+        let param_slices: Vec<&[i64]> = param_positions.iter().map(|r| r.as_slice()).collect();
+        let starts_slices: Vec<&[Vec<i64>]> = cand_starts.iter().map(|r| r.as_slice()).collect();
+        let ends_slices: Vec<&[Vec<i64>]> = cand_ends.iter().map(|r| r.as_slice()).collect();
+        let span_logits = self.pointer_head.score_batch_sparse(
+            &h,
+            &row_lens,
+            &param_slices,
+            &starts_slices,
+            &ends_slices,
+        )?;
         let heads_ms = t_heads.elapsed().as_secs_f64() * 1000.0;
 
         Ok(Step2Output {

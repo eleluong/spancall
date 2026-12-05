@@ -755,10 +755,19 @@ _src_manifest = Path(EVAL_V3_3_DIR) / "manifest.json"
 if _src_manifest.is_file():
     shutil.copy2(_src_manifest, Path(RESULTS_DIR) / "eval_manifest.json")
 
-_archive = Path(RESULTS_DIR).with_suffix(".tar.gz")
-with tarfile.open(_archive, "w:gz") as _tar:
-    _tar.add(RESULTS_DIR, arcname=Path(RESULTS_DIR).name)
-print(f"[archive] Wrote {_archive}")
+# Collect all lightweight artifacts (jsonl, md, json, csv, tex, yaml) into one
+# folder + .tar.gz for easy local pull — explicitly excluding model weights.
+PULL_DIR = f"{RESULTS_DIR}_pull"
+subprocess.run(
+    [
+        sys.executable,
+        str(PROJECT_ROOT / "scripts" / "collect_run_artifacts.py"),
+        "--results-dir", RESULTS_DIR,
+        "--out-dir", PULL_DIR,
+        "--config", COLAB_CFG_PATH,
+    ],
+    check=True,
+)
 """
     ),
 ]
