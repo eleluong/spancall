@@ -23,6 +23,18 @@ pub trait SpanCallEncoder: Send + Sync {
     /// `[B, 1, L, L]`, UltraBERT uses the key-side `[B, 1, 1, L]`); callers
     /// must never pass a pre-expanded bias.
     fn forward(&self, input_ids: &Tensor, attention_mask: &Tensor) -> Result<Tensor>;
+
+    /// Like `forward`, but lets callers pass a precomputed `has_padding` flag
+    /// from CPU so implementations avoid a mid-forward GPU->CPU sync on
+    /// `attention_mask`.
+    fn forward_with_padding(
+        &self,
+        input_ids: &Tensor,
+        attention_mask: &Tensor,
+        _has_padding: bool,
+    ) -> Result<Tensor> {
+        self.forward(input_ids, attention_mask)
+    }
 }
 
 pub struct Step1Output {
@@ -161,9 +173,10 @@ impl SpanCallEngine {
             .map_err(candle_core::Error::Msg)?;
         let flat_ids: Vec<u32> = input_ids.iter().flat_map(|r| r.iter().copied()).collect();
         let flat_mask: Vec<u32> = attention_mask.iter().flat_map(|r| r.iter().copied()).collect();
+        let has_padding = flat_mask.iter().any(|&v| v == 0);
         let ids_t = Tensor::from_vec(flat_ids, (b, l), &self.device)?;
         let mask_t = Tensor::from_vec(flat_mask, (b, l), &self.device)?;
-        self.encoder.forward(&ids_t, &mask_t)
+        self.encoder.forward_with_padding(&ids_t, &mask_t, has_padding)
     }
 
     pub fn forward_step1(
@@ -242,10 +255,11 @@ impl SpanCallEngine {
             flat_ids[bi * max_l..bi * max_l + ids.len()].copy_from_slice(ids);
             flat_mask[bi * max_l..bi * max_l + ids.len()].fill(1);
         }
+        let has_padding = flat_mask.iter().any(|&v| v == 0);
         let ids_t = Tensor::from_vec(flat_ids, (b, max_l), &self.device)?;
         let mask_t = Tensor::from_vec(flat_mask, (b, max_l), &self.device)?;
         let t_enc = Instant::now();
-        let h = self.encoder.forward(&ids_t, &mask_t)?;
+        let h = self.encoder.forward_with_padding(&ids_t, &mask_t, has_padding)?;
         self.device.synchronize()?;
         let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 
@@ -317,10 +331,11 @@ impl SpanCallEngine {
             flat_ids[bi * max_l..bi * max_l + ids.len()].copy_from_slice(ids);
             flat_mask[bi * max_l..bi * max_l + ids.len()].fill(1);
         }
+        let has_padding = flat_mask.iter().any(|&v| v == 0);
         let ids_t = Tensor::from_vec(flat_ids, (b, max_l), &self.device)?;
         let mask_t = Tensor::from_vec(flat_mask, (b, max_l), &self.device)?;
         let t_enc = Instant::now();
-        let h = self.encoder.forward(&ids_t, &mask_t)?;
+        let h = self.encoder.forward_with_padding(&ids_t, &mask_t, has_padding)?;
         self.device.synchronize()?;
         let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 

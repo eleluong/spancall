@@ -141,7 +141,7 @@ RUN_TAU_OFFLINE      = True      # Section 4a: 16-task τ-bench with offline Det
 RUN_TAU_LLM          = False     # Section 4b: 16-task τ-bench with real OpenAI-compatible LLM
 
 # --- Hardware / Batching (safe for ~12 GB VRAM) ---
-EVAL_BATCH_SIZE      = 8         # Increase to 16-32 on A100-40GB
+EVAL_BATCH_SIZE      = 32        # Lower to 8-16 if running on <=12 GB VRAM
 EVAL_WORKERS         = min(8, os.cpu_count() or 2)
 EVAL_V3_3_DIR        = str(PROJECT_ROOT / "data" / "eval_v3_3")
 ADV_LIMIT            = 500

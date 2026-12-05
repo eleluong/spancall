@@ -138,7 +138,7 @@ GRAD_CHECKPOINTING     = True      # Recommended for 16K-32K training
 SEED                   = 42
 
 # --- Evaluation Knobs (HF v4 + Frozen v3.3) ---
-EVAL_BATCH_SIZE        = 16        # Safe in inference mode (no backward activations)
+EVAL_BATCH_SIZE        = 32        # Safe in inference mode (no backward activations)
 EVAL_WORKERS           = NUM_WORKERS
 MAX_V4_EVAL_ROWS       = 2000
 RUN_V3_3_EVAL          = True

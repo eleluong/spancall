@@ -146,7 +146,7 @@ GRAD_CHECKPOINTING     = False     # ~25-30% faster than True; fits cleanly in 3
 SEED                   = 42
 
 # --- Evaluation Knobs (HF v4 + Frozen v3.3) ---
-EVAL_BATCH_SIZE        = 16        # Safe on 32 GB in inference mode (no backward activations)
+EVAL_BATCH_SIZE        = 32        # Safe on 32 GB in inference mode (no backward activations)
 EVAL_WORKERS           = NUM_WORKERS
 MAX_V4_EVAL_ROWS       = 2000
 RUN_V3_3_EVAL          = True
