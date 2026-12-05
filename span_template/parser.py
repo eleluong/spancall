@@ -101,9 +101,9 @@ def parse(text: str) -> ParseResult:
         m_tool = TOOL_RE.search(line)
         if m_tool:
             current_tool = m_tool.group(1)
-        elif NONE_RE.search(line):
-            # The <|none|> anchor belongs to no tool; everything after it
-            # (shared [CTX] context, utterance, recent rows) is tool-less too.
+        elif NONE_RE.search(line) or line.lstrip().startswith("<|sep|>"):
+            # The <|none|> anchor and <|sep|> end the tool schema block; everything
+            # after them (shared [CTX] context, utterance, recent rows) is tool-less.
             current_tool = None
         _parse_line(result, line, line_offset, current_tool)
         line_offset += len(line) + 1  # +1 for the '\n'
@@ -235,8 +235,13 @@ def _parse_line(result: ParseResult, line: str, line_offset: int,
         return
 
     # User utterance line — all tokens targetable (selectable).
+    # Skip continuation lines of multi-line tool/param descriptions while still
+    # inside a <|tool|> schema block (before <|none|> / <|sep|>).
     if not stripped.startswith("<|ctx_recent|>"):
-        add(0, stripped, stripped, "utterance", True, kind="string")
+        if tool is not None:
+            return
+        lead = len(line) - len(line.lstrip())
+        add(lead, stripped, stripped, "utterance", True, kind="string")
         return
 
     # CTX_RECENT line: "<|ctx_recent|> key="escaped value" | ..."

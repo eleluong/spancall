@@ -122,23 +122,23 @@ MAX_SEQ_LEN          = 8192      # Native ModernBERT-large window
 CONTEXT_BUDGET_TOK   = 5120      # Leaves ~3K tokens for native agent tool schemas + utterance inside 8,192 window
 ATTN_IMPLEMENTATION  = "auto"    # "auto" | "flash_attention_2" | "sdpa" | "eager"
 TORCH_DTYPE          = "bf16" if (torch.cuda.is_available() and getattr(torch.cuda, "is_bf16_supported", lambda: False)()) else ("fp16" if torch.cuda.is_available() else "fp32")
-PACK_TOOLS           = 6         # Match v3.3 floor (keeps all native agent tools on hermes_agent_traces)
+PACK_TOOLS           = 6         # Match v3.3 floor
 MAX_SPAN_WIDTH       = 16
 MAX_CANDS            = 1024
 MAX_DEV_ROWS         = 2000
 
-# --- Data & Training Knobs (tuned for 32 GB VRAM, v3.3 balanced mix @ 8K context) ---
+# --- Data & Training Knobs (quick-test default: 0.2 fraction x 2 epochs; set 1.0 x 3 for full run) ---
 HF_DATASET_ID          = "convoicon/spancall"
 HF_DATASET_CONFIG      = "v4"
 DATA_SOURCES           = ["hermes", "xlam"]
-DATA_FRACTION          = 1.0       # Fallback fraction for sources not listed in SOURCE_FRACTIONS
+DATA_FRACTION          = 0.2       # Fallback fraction for sources not listed in SOURCE_FRACTIONS
 SOURCE_FRACTIONS       = {
-    "hermes": 1.0,                 # 100% Hermes (~19K 1-call rows; upsampled 1:1 with xLAM when BALANCE_HERMES_TO_XLAM=True)
-    "xlam": 1.0,                   # 100% xLAM (~69K 1-call rows)
+    "hermes": 0.2,                 # 20% Hermes for fast iteration (1.0 = full ~19K 1-call rows; upsampled 1:1 with xLAM)
+    "xlam": 0.2,                   # 20% xLAM for fast iteration (1.0 = full ~69K 1-call rows)
 }
 BALANCE_HERMES_TO_XLAM = True      # Match v3.3: upsample Hermes 1:1 with xLAM using fresh per-copy jitter_seed
 NUM_WORKERS            = min(8, os.cpu_count() or 2)
-NUM_EPOCHS             = 3
+NUM_EPOCHS             = 2
 MICRO_BATCH_SIZE       = 8         # Packs short xlam/hermes rows (~750-1K tok) up to the 12K token cap
 EFFECTIVE_BATCH        = 128       # accum = 128 / 8 = 16
 MAX_TOKENS_PER_BATCH   = 12288     # ~26-27 GB peak VRAM with GRAD_CHECKPOINTING=False (safe ~5 GB headroom)

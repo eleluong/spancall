@@ -362,6 +362,9 @@ pub fn parse_rendered(text: &str) -> Vec<Entry> {
             || stripped.starts_with("<|sep|>")
             || stripped.starts_with("<|eos|>")
         {
+            if stripped.starts_with("<|sep|>") {
+                current_tool = None;
+            }
             line_char_offset += line_char_len + 1;
             continue;
         }
@@ -588,6 +591,13 @@ pub fn parse_rendered(text: &str) -> Vec<Entry> {
             continue;
         }
 
+        // Skip continuation lines of multi-line tool/param descriptions while
+        // still inside a <|tool|> schema block (before <|none|> / <|sep|>).
+        if current_tool.is_some() {
+            line_char_offset += line_char_len + 1;
+            continue;
+        }
+
         // User utterance line
         let lead_bytes = line.len() - line.trim_start().len();
         let trail_bytes = line.len() - line.trim_end().len();
@@ -644,5 +654,39 @@ mod tests {
         )
         .expect("non-string enum values should stringify cleanly");
         assert!(out.text.contains("<|ctx_enum|> 1 | False | None | True"));
+    }
+
+    #[test]
+    fn test_multiline_tool_desc_not_tagged_as_utterance() {
+        let tools = vec![ToolDefinition {
+            name: "patch".into(),
+            description: "Apply diff:\n@@ hint @@\n context line\n-old\n+new".into(),
+            parameters: vec![ParameterSchemaWire {
+                name: "diff".into(),
+                description: "Unified diff".into(),
+                param_type: "string".into(),
+                required: true,
+                enum_vals: None,
+                default: None,
+                items_type: None,
+                entity_class: None,
+            }],
+            risk_tier: "read_only".into(),
+            object_paths: None,
+        }];
+        let out = build_input_multi(
+            &tools,
+            "apply this patch",
+            &[],
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+        )
+        .expect("multiline tool desc should render cleanly");
+        let utt: Vec<&str> = out
+            .entries
+            .iter()
+            .filter(|e| e.segment == "utterance")
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(utt, vec!["apply this patch"]);
     }
 }

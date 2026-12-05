@@ -5,9 +5,8 @@ Dedicated, model-agnostic SpanCall v4 evaluation notebook. Loads any released
 or local SpanCall checkpoint (ModernBERT-8K, UltraBERT-32K, or v3.3) via
 ``spancall.hub.load_resolver`` and runs the complete evaluation checklist:
 
-1. **HF ``v4`` Held-Out Two-Step Eval** (``hermes_agent_traces_eval``,
-   ``hermes_eval``, ``xlam_eval``) with stratified F/A metrics, latency p50/p95,
-   and the 7-bucket error taxonomy.
+1. **HF ``v4`` Held-Out Two-Step Eval** (``hermes_eval``, ``xlam_eval``) with
+   stratified F/A metrics, latency p50/p95, and the 7-bucket error taxonomy.
 2. **Frozen ``v3.3`` Tier 1 & Tier 2 Fair Eval + Audited Export**
    (``fair_*``, ``full_*``, ``ood_schema``, ``ood_para``, ``adversarial``) via
    ``scripts/build_fair_eval_v3_3.py`` + ``scripts/export_v3_3_results.py``
@@ -57,7 +56,7 @@ CELLS: List[Dict[str, Any]] = [
 
 Standalone evaluation notebook for any SpanCall checkpoint (HF Hub repo ID or local directory — ModernBERT-8K, UltraBERT-32K, or v3.3):
 1. **Load Resolver & Inspect Config:** Loads the checkpoint via `spancall.hub.load_resolver` and prints `resolve_config.json` (backbone, `max_seq_len`, `resolve_mode`, attention kernel, dtype).
-2. **HF `v4` Held-Out Two-Step Eval:** Evaluates `hermes_agent_traces_eval`, `hermes_eval`, and `xlam_eval` (`Exact Call`, `Tool Acc`, `Param F1`, `Hit Rate`, `Prec@Hit`, `FalseHit@A`, `p50/p95` latency, stratified `F/A` breakdown, and 7-bucket error taxonomy).
+2. **HF `v4` Held-Out Two-Step Eval:** Evaluates `hermes_eval` and `xlam_eval` (`Exact Call`, `Tool Acc`, `Param F1`, `Hit Rate`, `Prec@Hit`, `FalseHit@A`, `p50/p95` latency, stratified `F/A` breakdown, and 7-bucket error taxonomy).
 3. **Frozen `v3.3` Tier 1 & Tier 2 Fair Eval + LLM Parity Comparison + Audited Export:** Auto-builds `data/eval_v3_3/` from HF `v4` splits if missing, runs two-step SpanCall inference on all 10 splits, optionally runs (or reuses cached) OpenAI-compatible LLM baselines via `scripts/eval_llm_local.py`, and runs `scripts/export_v3_3_results.py` (`audit_report.md` with side-by-side SpanCall vs. LLM vs. Hybrid Fallback tables, `final_report.json`, CSV/LaTeX tables).
 4. **16-Task Extended τ-bench Agentic Eval:** Runs offline deterministic verification (`llm_only`, `router_schema`, `prefetch_router`, `shadow`) and optionally a live OpenAI-compatible LLM run (`RUN_TAU_LLM = True`).
 5. **Unified Checklist & Archive:** Verifies every expected artifact exists and writes `<RESULTS_DIR>.tar.gz`."""
@@ -132,7 +131,7 @@ TRUST_REMOTE_CODE    = None      # None = inherit from resolve_config.json (True
 # --- Evaluation Suites ---
 HF_DATASET_ID        = "convoicon/spancall"
 HF_DATASET_CONFIG    = "v4"
-V4_EVAL_SOURCES      = ["hermes", "xlam"]  # Add "hermes_agent_traces" if evaluating agentic traces
+V4_EVAL_SOURCES      = ["hermes", "xlam"]
 MAX_V4_EVAL_ROWS     = 2000      # Per-source cap on HF v4 *_eval splits (0 = full split)
 
 RUN_V4_EVAL          = True      # Section 2: HF v4 held-out *_eval splits
@@ -227,7 +226,7 @@ def _res_to_pred_dict(s, res):
     }
 """
     ),
-    _md("## 2. HF `v4` Held-Out Two-Step Evaluation (`hermes_agent_traces_eval`, `hermes_eval`, `xlam_eval`)"),
+    _md("## 2. HF `v4` Held-Out Two-Step Evaluation (`hermes_eval`, `xlam_eval`)"),
     _code(
         """from datasets import load_dataset
 from spancall.data.schema import UnifiedSample, hf_row_to_sample_dict

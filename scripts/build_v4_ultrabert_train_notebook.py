@@ -118,19 +118,19 @@ MAX_SEQ_LEN         = 16384     # Raise to 32768 on A100-80GB / H100 after Secti
 CONTEXT_BUDGET_TOK  = 12288
 ATTN_IMPLEMENTATION = "auto"    # "auto" | "flash_attention_2" | "sdpa" | "eager"
 TORCH_DTYPE         = "bf16"    # "bf16" | "fp16" | "fp32"
-PACK_TOOLS          = 6         # Match v3.3 floor (keeps all native agent tools on hermes_agent_traces)
+PACK_TOOLS          = 6         # Match v3.3 floor
 MAX_SPAN_WIDTH      = 16
 MAX_CANDS           = 1024
 MAX_DEV_ROWS        = 2000      # Per-source cap on dev rows to keep tensorization & eval fast
 
-# --- Data & Training Knobs ---
+# --- Data & Training Knobs (quick-test default: 0.2 fraction x 2 epochs; set 1.0 x 3 for full run) ---
 HF_DATASET_ID          = "convoicon/spancall"
 HF_DATASET_CONFIG      = "v4"
 DATA_SOURCES           = ["hermes", "xlam"]
-DATA_FRACTION          = 1.0       # Fraction of each source's train split to tensorize & train on (1.0 = full)
+DATA_FRACTION          = 0.2       # Fraction of each source's train split to tensorize & train on (1.0 = full)
 BALANCE_HERMES_TO_XLAM = True      # Match v3.3: upsample Hermes 1:1 with xLAM using fresh per-copy jitter_seed
 NUM_WORKERS            = min(8, os.cpu_count() or 2)  # Match actual CPU cores to avoid oversubscription on 2-core Colab
-NUM_EPOCHS             = 3
+NUM_EPOCHS             = 2
 MICRO_BATCH_SIZE       = 8
 EFFECTIVE_BATCH        = 128
 MAX_TOKENS_PER_BATCH   = 16384

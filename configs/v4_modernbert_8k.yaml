@@ -10,7 +10,7 @@ experiment:
   output_dir: "results/v4_modernbert_8k"
 
 data:
-  fraction: 1.0
+  fraction: 0.2
   pack_tools: 6
   max_calls: 1
   call_min_prob: 0.25
@@ -62,14 +62,14 @@ optimization:
   learning_rate_head: 1.0e-4
   weight_decay: 0.01
   warmup_ratio: 0.06
-  layerwise_decay: 0.85
+  layerwise_decay: 1.0
   batch_size: 8
   effective_batch_size: 128
   max_tokens_per_batch: 12288
   optimizer: "adamw"
   scheduler: "cosine_warmup"
   min_lr_ratio: 0.10
-  num_epochs: 3
+  num_epochs: 2
   mixed_precision: "bf16"
   early_stopping_patience: 1
   early_stopping_min_delta: 1.0e-4

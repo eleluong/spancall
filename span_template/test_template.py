@@ -566,6 +566,30 @@ class OffsetMappingTest(unittest.TestCase):
         # bridge/delimiter chars between entries still map to None
         self.assertIsNone(per_token[4])  # '<'
 
+    def test_leading_whitespace_utterance_and_multiline_tool_desc(self):
+        # Regression test: leading spaces in a line must shift char_start by
+        # len(line) - len(line.lstrip()) instead of anchoring at 0, and
+        # continuation lines of multi-line tool descriptions must not be tagged
+        # as selectable utterance entries.
+        from span_template.parser import parse
+
+        parsed = parse("  context line\n")
+        self.assertEqual(len(parsed.entries), 1)
+        e = parsed.entries[0]
+        self.assertEqual(e.segment, "utterance")
+        self.assertEqual(parsed.text[e.char_start:e.char_end], "context line")
+
+        tool = Tool(
+            name="patch",
+            description="Apply diff:\n@@ hint @@\n context line\n-old\n+new",
+            params=[Param(name="diff", description="Unified diff")],
+        )
+        out = build_input(tool, "apply this patch", now=date(2026, 1, 1))
+        utt_entries = [ent for ent in out.entries if ent.segment == "utterance"]
+        self.assertEqual([ent.text for ent in utt_entries], ["apply this patch"])
+        for ent in out.entries:
+            self.assertEqual(out.text[ent.char_start:ent.char_end], ent.text)
+
 
 if __name__ == "__main__":
     unittest.main()
